@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (v0.2.0 ready)
+## v0.2.0 (2026-12-16)
 
 - Added automatic same-grain DAX query fusion inside `query` batches: multiple structured queries sharing one model, grain, and filters merge into a single `SUMMARIZECOLUMNS` HTTP call (`fused: true`) while mixed grains and `TOPN` stay parallel.
 - Added `cross_model_filter` inside `query`: resolves entity keys or cyclic-safe multi-hop parent chains from one live Semantic Model (using a fast zero-hash Rust BFS) and pushes exact IDs into a second model via `TREATAS(...)`.
