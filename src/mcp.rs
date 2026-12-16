@@ -1,5 +1,5 @@
-//! Spec-compliant JSON-RPC 2.0 stdio MCP server exposing 4 read-only tools:
-//! `discover`, `peek`, `query`, `explain`.
+//! Spec-compliant JSON-RPC 2.0 stdio MCP server exposing 7 read-only tools:
+//! `discover`, `peek`, `query`, `explain`, `ontology_search`, `ontology_resolve`, `ontology_lineage`.
 
 use crate::dax::FilterSpec;
 use crate::engine::{RouterEngine, SingleQuerySpec};
@@ -77,6 +77,41 @@ pub fn tool_definitions() -> Value {
                     "top_k": { "type": "integer", "default": 5 }
                 },
                 "required": ["model", "measure"]
+            }
+        },
+        {
+            "name": "ontology_search",
+            "description": "Search the open Virtual Ontology (models, concepts, metrics, links) and synonyms in < 2 ms via local SQLite FTS5.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Business term, synonym, or concept to search." },
+                    "kind": { "type": "string", "enum": ["model", "concept", "metric", "link"], "description": "Optional filter by ontology collection." },
+                    "limit": { "type": "integer", "default": 20 }
+                }
+            }
+        },
+        {
+            "name": "ontology_resolve",
+            "description": "Deterministically resolve a business term or synonym to its canonical Virtual Ontology metric or concept, preferring certified items and flagging conflicts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "term": { "type": "string", "description": "Business term or synonym to resolve." },
+                    "kind": { "type": "string", "enum": ["metric", "concept"], "description": "Optional filter by metric or concept." }
+                },
+                "required": ["term"]
+            }
+        },
+        {
+            "name": "ontology_lineage",
+            "description": "Inspect full provenance, model bindings, DAX/schema hashes, additivity safety, and verified cross-model links for any Virtual Ontology metric or concept.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id_or_name": { "type": "string", "description": "Ontology ID (e.g. 'metric.net_revenue') or display name." }
+                },
+                "required": ["id_or_name"]
             }
         }
     ])
@@ -197,6 +232,26 @@ async fn dispatch_tool(engine: &RouterEngine, name: &str, args: Value) -> Result
             engine
                 .explain(model, measure, filters, compare_filters, args["decompose_by"].as_str(), top_k)
                 .await
+        }
+        "ontology_search" => {
+            let q = args["query"].as_str().unwrap_or("");
+            let limit = args["limit"].as_u64().unwrap_or(20) as usize;
+            engine
+                .ontology_search(q, args["kind"].as_str(), limit)
+                .await
+        }
+        "ontology_resolve" => {
+            let term = args["term"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'term'"))?;
+            engine.ontology_resolve(term, args["kind"].as_str()).await
+        }
+        "ontology_lineage" => {
+            let id_or_name = args["id_or_name"]
+                .as_str()
+                .or_else(|| args["name"].as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing 'id_or_name'"))?;
+            engine.ontology_lineage(id_or_name).await
         }
         other => anyhow::bail!("Unknown tool: {other}"),
     }

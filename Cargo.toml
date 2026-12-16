@@ -8,6 +8,7 @@ repository = "https://github.com/tenfingerseddy/fabric-semantic-router"
 
 [dependencies]
 anyhow = "1"
+axum = "0.7"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
@@ -20,7 +21,6 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]
-axum = "0.7"
 tempfile = "3"
 
 [profile.release]

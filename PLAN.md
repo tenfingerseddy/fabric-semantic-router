@@ -8,12 +8,13 @@ Business users want AI agents (Claude, Copilot, ChatGPT, Cursor) to pull deep, a
 
 ## 2. One blazing-fast business-user MCP (Compiled Rust)
 
-**`fabric-semantic-router`** is a single compiled Rust binary (~3.6 ms cold boot, zero Python/Node/.NET install) that connects **live** to Microsoft Fabric and Power BI workspaces (zero local files) and exposes **4 sharp, read-only tools** for deep AI exploration:
+**`fabric-semantic-router`** is a single compiled Rust binary (zero Python/Node/.NET install) that connects **live** to Microsoft Fabric and Power BI workspaces (zero local files) and exposes **7 sharp, read-only tools** (4 live data tools + 3 open Virtual Ontology tools) plus an optional local `--http` sidecar:
 
 1. **`discover`:** Scans live Fabric workspaces (`INFO.VIEW.*`) once in parallel into a local user-scoped `SQLite FTS5` index (`< 2 ms` search). Auto-links shared keys across models, detects parent chains, flags non-additive ratios from live DAX, and warns when two models define the same KPI differently.
 2. **`peek`:** Checks real column values, date ranges, and nulls (from user-scoped cache or bounded live queries) so AI agents stop guessing filter spellings.
 3. **`query`:** Executes structured slices (`SUMMARIZECOLUMNS` + `TREATAS` + `TOPN`) OR full read-only `EVALUATE` DAX, supporting **parallel multi-model batches** over a warm HTTP/2 pool, active relationship checks, non-additive `SUM` refusal, exact `Decimal` math, native VertiPaq RLS, in-flight dedupe, and refresh-generation caching (`< 1 ms` warm hit).
-4. **`explain`:** Single-shot parallel top-drivers breakdown (refusing non-additive ratio splits) plus plain-English "why is this blank?" diagnosis.
+4. **`explain`:** Single-shot parallel top-drivers breakdown, period-over-period variance attribution, non-additive guard, and plain-English "why is this blank?" diagnosis.
+5. **`ontology_search`, `ontology_resolve`, `ontology_lineage`:** Fast `< 2 ms` FTS5 search, deterministic resolution, and full provenance over an open MIT Virtual Ontology (`schemas/virtual-ontology.v1.schema.json`), with `discover --draft-ontology`, shifted-value dense-key coincidence guard, dual-axis additivity checks, and stateless Apache Ossie YAML export (`export --format ossie`).
 
 ## 3. Zero-admin live auth & speed design
 
@@ -28,4 +29,4 @@ Business users want AI agents (Claude, Copilot, ChatGPT, Cursor) to pull deep, a
 ## 5. Milestones
 
 - **v0.1:** Compiled Rust binary with live Entra/SPN/az auth, 4 MCP tools (`discover`, `peek`, `query`, `explain`), SQLite FTS5 + refresh-keyed HTTP/2 engine, 24-check automated HTTP/2 suite, and live Fabric cold-vs-warm benchmark.
-- **v0.2+:** Cross-platform release binaries (Linux, macOS, Windows), same-grain DAX query fusion, and cross-model driver attribution.
+- **v0.2+:** Cross-platform release binaries (Linux, macOS, Windows), same-grain DAX query fusion, cross-model chains, range/fuzzy filters, parallel variance explain, and open Virtual Ontology v1 (`--draft-ontology`, `--ontology`, `--http`, 3 ontology MCP tools, Apache Ossie export).

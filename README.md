@@ -12,17 +12,41 @@ Microsoft Fabric Ontology is also TMDL under the hood, yet it forces you to copy
 |---|---|---|
 | **Setup** | Preview tenant toggle, F8+ capacity, generate ontology, manually merge models, refresh on changes | **1 binary + 1 work-account sign-in (0 Azure app registration, 0 local files)** |
 | **Source of truth** | Second TMDL copy that drifts and strips Calc Groups, RLS, Field Parameters, and M transforms | **Queries your live Semantic Models directly on VertiPaq** |
-| **AI agent depth** | 2 rigid tools, 200-row cap, breaks Data and Operations Agents on Semantic Models | **4 read-only tools (`discover`, `peek`, `query`, `explain`) for deep multi-step analysis** |
+| **AI agent depth** | 2 rigid tools, 200-row cap, breaks Data and Operations Agents on Semantic Models | **7 read-only tools (4 live data + 3 Virtual Ontology) for deep multi-step analysis** |
 | **Decimal precision & RLS** | Fabric Graph returns `null` for `Decimal`; no Service Principal MCP auth | **Exact `Decimal` + native VertiPaq RLS + Service Principal & work-account auth** |
 | **Speed** | Serial REST hops (~0.9 s wire overhead each) | **Warm HTTP/2 parallel batching, `< 2 ms` local SQLite FTS5 catalog, `< 1 ms` refresh-keyed cache** |
 | **Safety** | Passive hand-written text notes | **Auto-blocks bad ratio `SUM`s from live DAX, warns on disconnected joins and cross-model KPI conflicts** |
 
-## 4 Read-Only MCP Tools
+## 7 Read-Only MCP Tools
 
-1. **`discover`:** Searches all live workspaces and models via a local user-scoped `SQLite FTS5` index (`< 2 ms`). Auto-links shared keys (`CustomerId`, `AssetId`), detects parent chains, marks non-additive ratios from DAX, and flags when two models define the same KPI differently.
+### Live Data Tools
+
+1. **`discover`:** Searches all live workspaces and models via a local user-scoped `SQLite FTS5` index (`< 2 ms`). Auto-links shared keys (`CustomerId`, `AssetId`), detects parent chains, marks non-additive ratios from DAX, ranks certified models first when a Virtual Ontology overlay is loaded, and flags when two models define the same KPI differently.
 2. **`peek`:** Checks real distinct column values, date ranges, and nulls (cached per user and model refresh) so agents never guess filter spellings.
-3. **`query`:** Runs 1 or up to 12 queries in parallel across multiple live models over warm HTTP/2. Accepts structured slices (`measures`, `group_by`, `filters` supporting `is`, `is_not`, `from`, `after`, `up_to`, `before`, `between` with ISO dates and numeric types, plus automatic fuzzy value resolution from cached dimensions), cross-model key/chain joins (`cross_model_filter` pushed via `TREATAS`), OR full read-only `EVALUATE` DAX. Automatically fuses same-grain queries on one model into a single HTTP call, blocks illegal ratio `SUM`s, checks active joins, dedupes in-flight calls, and caches per user+refresh.
-4. **`explain`:** Single-shot parallel top-drivers breakdown, period-over-period variance attribution (`compare_filters`), non-additive guard (by DAX, name, or sum-of-parts math), and plain-English "why is this blank?" diagnosis.
+3. **`query`:** Runs 1 or up to 12 queries in parallel across multiple live models over warm HTTP/2. Accepts structured slices (`measures`, `group_by`, `filters` supporting `is`, `is_not`, `from`, `after`, `up_to`, `before`, `between` with ISO dates and numeric types, plus automatic fuzzy value resolution from cached dimensions), cross-model key/chain joins (`cross_model_filter` pushed via `TREATAS`), OR full read-only `EVALUATE` DAX. Automatically fuses same-grain queries on one model into a single HTTP call, blocks illegal ratio `SUM`s (from live DAX or ontology safety overrides), checks active joins, dedupes in-flight calls, and caches per user+refresh.
+4. **`explain`:** Single-shot parallel top-drivers breakdown, period-over-period variance attribution (`compare_filters`), non-additive guard (by DAX, name, sum-of-parts math, or ontology override), and plain-English "why is this blank?" diagnosis.
+
+### Open Virtual Ontology Tools
+
+5. **`ontology_search`:** Searches the open Virtual Ontology (`models`, `concepts`, `metrics`, `links`) and business synonyms in `< 2 ms` via local SQLite FTS5.
+6. **`ontology_resolve`:** Resolves a business term or synonym to its canonical metric or concept, preferring `certified` items and flagging `conflicted` terms as ambiguous.
+7. **`ontology_lineage`:** Returns full provenance, model bindings, DAX/schema hashes, additivity safety, and verified cross-model links for any metric or concept.
+
+## Virtual Ontology CLI, HTTP Sidecar, and Apache Ossie Export
+
+Auto-draft a schema-valid Virtual Ontology (`schemas/virtual-ontology.v1.schema.json`) and separate Gap Queue (`schemas/gaps.v1.schema.json`) from your live models without overwriting human-certified definitions:
+
+```bash
+./target/release/fabric-semantic-router discover --draft-ontology ./ontology-out
+./target/release/fabric-semantic-router --ontology ./ontology-out/ontology.v1.json discover revenue
+./target/release/fabric-semantic-router --ontology ./ontology-out/ontology.v1.json export --format ossie > ontology.ossie.yaml
+```
+
+Run as a local HTTP JSON sidecar (`/health`, `/v1/discover`, `/v1/peek`, `/v1/query`, `/v1/explain`, `/v1/ontology/*`) for external apps and agents:
+
+```bash
+./target/release/fabric-semantic-router --ontology ./ontology-out/ontology.v1.json --http 127.0.0.1:8787
+```
 
 ## Quickstart
 
@@ -58,7 +82,7 @@ Pass `["--workspace", "Finance Prod"]` in `args` to scope to one workspace.
 ## Run the Automated Verification Suite
 
 ```bash
-# Offline 24-check HTTP/2 mock suite + cold-boot & cache speed bars:
+# Offline 42-check HTTP/2 mock suite + cold-boot & cache speed bars:
 ./eval.sh
 
 # Include live Microsoft Fabric verification:

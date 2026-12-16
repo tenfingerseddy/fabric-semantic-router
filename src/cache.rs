@@ -84,6 +84,15 @@ impl LocalCache {
                 dax_hash TEXT NOT NULL,
                 rows_json TEXT NOT NULL,
                 PRIMARY KEY (user_hash, model_id, refresh_gen, dax_hash)
+             );
+             CREATE VIRTUAL TABLE IF NOT EXISTS ontology_fts USING fts5(
+                kind,
+                obj_id UNINDEXED,
+                name,
+                state UNINDEXED,
+                model_ids UNINDEXED,
+                synonyms,
+                description
              );",
         )?;
         Ok(Self {
@@ -222,6 +231,139 @@ impl LocalCache {
             hits.push(r?);
         }
         Ok(hits)
+    }
+
+    /// Atomically index a Virtual Ontology into local SQLite FTS5 for < 2 ms search.
+    pub fn index_ontology(&self, ont: &crate::ontology::VirtualOntology) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM ontology_fts", [])?;
+        for m in &ont.models {
+            let syns = format!("{} {}", m.workspace_name, m.domain);
+            let desc = m.default_date_column.as_deref().unwrap_or("");
+            tx.execute(
+                "INSERT INTO ontology_fts VALUES ('model', ?1, ?2, ?3, ?4, ?5, ?6)",
+                params![m.model_id, m.name, m.status, m.model_id, syns.trim(), desc],
+            )?;
+        }
+        for c in &ont.concepts {
+            let mids: Vec<&str> = c.bindings.iter().map(|b| b.model_id.as_str()).collect();
+            tx.execute(
+                "INSERT INTO ontology_fts VALUES ('concept', ?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    c.id,
+                    c.name,
+                    c.state,
+                    mids.join(","),
+                    c.synonyms.join(" "),
+                    c.description
+                ],
+            )?;
+        }
+        for m in &ont.metrics {
+            let mids: Vec<&str> = m.bindings.iter().map(|b| b.model_id.as_str()).collect();
+            tx.execute(
+                "INSERT INTO ontology_fts VALUES ('metric', ?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    m.id,
+                    m.name,
+                    m.state,
+                    mids.join(","),
+                    m.synonyms.join(" "),
+                    m.description
+                ],
+            )?;
+        }
+        for l in &ont.links {
+            let label = format!("{}.{} -> {}.{}", l.from.table, l.from.column, l.to.table, l.to.column);
+            let mids = format!("{},{}", l.from.model_id, l.to.model_id);
+            let syns = format!("{} {}", l.concept_id, l.join_safety);
+            tx.execute(
+                "INSERT INTO ontology_fts VALUES ('link', ?1, ?2, ?3, ?4, ?5, ?6)",
+                params![l.id, label, l.state, mids, syns, l.cardinality],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Sub-millisecond full-text search across the indexed Virtual Ontology (models, concepts, metrics, links).
+    pub fn search_ontology_fts(
+        &self,
+        query: &str,
+        kind: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Value>> {
+        let terms: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("\"{}\"*", t.replace('"', "")))
+            .collect();
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        let cap = limit.clamp(1, 100) as i64;
+        let kind_clean = kind.map(str::trim).filter(|s| !s.is_empty());
+
+        let row_to_val = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
+            let mids_raw: String = r.get(4)?;
+            let mids: Vec<&str> = mids_raw.split(',').filter(|s| !s.is_empty()).collect();
+            Ok(serde_json::json!({
+                "kind": r.get::<_, String>(0)?,
+                "id": r.get::<_, String>(1)?,
+                "name": r.get::<_, String>(2)?,
+                "state": r.get::<_, String>(3)?,
+                "modelIds": mids,
+                "synonyms": r.get::<_, String>(5)?,
+                "description": r.get::<_, String>(6)?,
+            }))
+        };
+
+        if terms.is_empty() {
+            if let Some(k) = kind_clean {
+                let mut stmt = conn.prepare(
+                    "SELECT kind, obj_id, name, state, model_ids, synonyms, description
+                     FROM ontology_fts WHERE kind = ?1 LIMIT ?2",
+                )?;
+                for r in stmt.query_map(params![k, cap], row_to_val)? {
+                    out.push(r?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT kind, obj_id, name, state, model_ids, synonyms, description
+                     FROM ontology_fts LIMIT ?1",
+                )?;
+                for r in stmt.query_map(params![cap], row_to_val)? {
+                    out.push(r?);
+                }
+            }
+            return Ok(out);
+        }
+
+        let fts_expr = terms.join(" OR ");
+        if let Some(k) = kind_clean {
+            let mut stmt = conn.prepare(
+                "SELECT kind, obj_id, name, state, model_ids, synonyms, description
+                 FROM ontology_fts
+                 WHERE ontology_fts MATCH ?1 AND kind = ?2
+                 ORDER BY rank
+                 LIMIT ?3",
+            )?;
+            for r in stmt.query_map(params![fts_expr, k, cap], row_to_val)? {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT kind, obj_id, name, state, model_ids, synonyms, description
+                 FROM ontology_fts
+                 WHERE ontology_fts MATCH ?1
+                 ORDER BY rank
+                 LIMIT ?2",
+            )?;
+            for r in stmt.query_map(params![fts_expr, cap], row_to_val)? {
+                out.push(r?);
+            }
+        }
+        Ok(out)
     }
 
     pub fn get_dim_profile(

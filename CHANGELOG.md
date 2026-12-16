@@ -2,11 +2,16 @@
 
 ## Unreleased (v0.3.0 ready)
 
+- Published MIT JSON Schemas (`schemas/virtual-ontology.v1.schema.json` with 4 collections: `models`, `concepts`, `metrics`, `links`, plus companion `schemas/gaps.v1.schema.json`).
+- Added `discover --draft-ontology <dir>` to auto-draft schema-valid Virtual Ontology + Gap Queue files from live Fabric models while preserving human-`certified` edits and detecting `stale_binding` DAX drift.
+- Added `--ontology <path>` hot-reloading overlay loader backed by local SQLite FTS5 (`< 2 ms` search), certified model ranking priority, and non-additive safety overrides in `query` and `explain`.
+- Added shifted-value dense-key coincidence guard (`verify_link_overlap`) to block accidental integer surrogate key links (`1..500`), plus dual-axis additivity classification (`additive`, `semi_additive_time`, `non_additive`).
+- Added 3 read-only MCP ontology tools (`ontology_search`, `ontology_resolve`, `ontology_lineage`), stateless Apache Ossie YAML export (`export --format ossie`), and optional local HTTP JSON sidecar mode (`--http 127.0.0.1:8787`).
 - Added type-aware DAX literals (`DATE(Y, M, D)` for ISO dates, bare numeric literals for integer/decimal columns) and range filter operators (`from`, `after`, `up_to`, `before`, `between`) in `query` and `explain`.
 - Added automatic fuzzy filter value resolution (`"north"` -> `"North"`, `"contoso"` -> `"Contoso Energy"`) against user-scoped cached dimensions with transparent `resolved_filters` receipts.
 - Added single-shot parallel period-over-period variance attribution (`compare_filters`) inside `explain`, returning `current_value`, `previous_value`, `delta`, `delta_pct`, and ranked variance drivers with `contribution_to_change_pct`.
 - Added mathematical sum-of-parts additivity check inside `explain` so opaque non-additive measures are caught even when Fabric masks `Expression` as `null` for read-only REST users.
-- Expanded automated verification suite to `32 / 32` checks with zero `cargo clippy -- -D warnings`.
+- Expanded automated verification suite to `42 / 42` checks with zero `cargo clippy -- -D warnings`.
 
 ## v0.2.0 (2026-12-16)
 

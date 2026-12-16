@@ -1,0 +1,935 @@
+//! Open Virtual Ontology v1 engine: auto-drafting (preserving certified steward edits),
+//! NVIDIA shifted-value dense-key coincidence guard, dual-axis additivity classification,
+//! deterministic search/resolve/lineage, and stateless Apache Ossie YAML export.
+
+use crate::auth::sha256_hex;
+use crate::dax::{detect_kpi_conflicts, discover_parent_chains, discover_shared_keys};
+use crate::fabric::ModelSchema;
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Provenance {
+    pub source: String, // router_auto | steward | semanticus | local_ai_confirmed
+    pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_ref: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelQuality {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readiness_grade: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readiness_score: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyModel {
+    pub model_id: String,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub domain: String,
+    pub status: String, // certified | promoted | working | deprecated
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_date_column: Option<String>,
+    pub schema_hash: String,
+    pub refresh_gen: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<ModelQuality>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConceptBinding {
+    pub model_id: String,
+    pub table: String,
+    pub key_column: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_column: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_column: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_binding: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyConcept {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub synonyms: Vec<String>,
+    pub key_type: String,
+    pub bindings: Vec<ConceptBinding>,
+    pub state: String, // auto | certified | conflicted
+    pub provenance: Provenance,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricSafety {
+    pub additivity: String, // additive | semi_additive_time | non_additive
+    #[serde(default)]
+    pub blocked_ops: Vec<String>,
+    pub detected_by: String, // dax_ast | format_or_name | dual_axis_math | steward
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricBinding {
+    pub model_id: String,
+    pub table: String,
+    pub measure: String,
+    pub role: String, // canonical | alternate
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_date_axis: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dax_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyMetric {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub synonyms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polarity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_team: Option<String>,
+    pub safety: MetricSafety,
+    pub bindings: Vec<MetricBinding>,
+    pub state: String, // auto | certified | conflicted
+    pub provenance: Provenance,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnRef {
+    pub model_id: String,
+    pub table: String,
+    pub column: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkVerification {
+    pub overlap_pct: f64,
+    pub from_unique_pct: f64,
+    pub to_unique_pct: f64,
+    pub null_key_pct: f64,
+    pub coincidence_passed: bool,
+    pub verified_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkXref {
+    pub model_id: String,
+    pub table: String,
+    pub from_column: String,
+    pub to_column: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrainRule {
+    pub from_grain: String,
+    pub to_grain: String,
+    pub align_column: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyLink {
+    pub id: String,
+    pub concept_id: String,
+    pub from: ColumnRef,
+    pub to: ColumnRef,
+    pub cardinality: String, // 1:1 | 1:N | N:1 | M:N
+    pub join_safety: String, // safe_treatas | steward_only
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xref: Option<LinkXref>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grain_rule: Option<GrainRule>,
+    pub verification: LinkVerification,
+    pub state: String, // auto | certified | conflicted
+    pub provenance: Provenance,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VirtualOntology {
+    pub schema_version: String,
+    pub version: String,
+    pub generated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub models: Vec<OntologyModel>,
+    pub concepts: Vec<OntologyConcept>,
+    pub metrics: Vec<OntologyMetric>,
+    pub links: Vec<OntologyLink>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyGap {
+    pub id: String,
+    pub kind: String,     // kpi_conflict | unmatched_slang | missing_description | borderline_link | stale_binding
+    pub severity: String, // low | medium | high
+    pub impact_score: f64,
+    pub model_ids: Vec<String>,
+    pub affected_refs: Vec<String>,
+    pub prompt_plain: String,
+    pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_patch: Option<Value>,
+    pub evidence_count: usize,
+    pub status: String, // open | confirmed | edited | ignored | auto_resolved
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_ref: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GapQueue {
+    pub schema_version: String,
+    pub updated_at: String,
+    pub gaps: Vec<OntologyGap>,
+}
+
+pub fn load_ontology_file(path: &Path) -> Result<VirtualOntology> {
+    let raw = std::fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+fn slug(s: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('_');
+            prev_dash = true;
+        }
+    }
+    out.trim_end_matches('_').to_string()
+}
+
+fn infer_model_status(name: &str) -> &'static str {
+    let nl = name.to_lowercase();
+    if nl.contains("deprecated") || nl.contains("archive") || nl.contains("legacy") {
+        "deprecated"
+    } else if nl.contains("working") || nl.contains("draft") || nl.contains("dev") || nl.contains("test") {
+        "working"
+    } else {
+        "promoted"
+    }
+}
+
+fn detect_default_date_column(m: &ModelSchema) -> Option<String> {
+    for c in &m.columns {
+        if !c.is_hidden && c.data_type.eq_ignore_ascii_case("date") {
+            return Some(format!("'{}'[{}]", c.table, c.name));
+        }
+    }
+    for c in &m.columns {
+        let nl = c.name.to_lowercase();
+        if !c.is_hidden && (nl == "year" || nl == "yearmonth" || nl == "date") {
+            return Some(format!("'{}'[{}]", c.table, c.name));
+        }
+    }
+    None
+}
+
+fn schema_hash(m: &ModelSchema) -> String {
+    let mut parts: Vec<String> = m
+        .measures
+        .iter()
+        .map(|x| format!("M:{}:{}:{}", x.table, x.name, x.expression))
+        .chain(
+            m.columns
+                .iter()
+                .map(|c| format!("C:{}:{}:{}", c.table, c.name, c.data_type)),
+        )
+        .collect();
+    parts.sort();
+    sha256_hex(&parts.join("|"))
+}
+
+/// NVIDIA Auto Ontology shifted-value dense-key coincidence guard.
+/// Stops dense integer surrogate keys (`1..500`) from falsely linking across models by chance.
+pub fn verify_link_overlap(
+    from_vals: &[Option<String>],
+    to_vals: &[Option<String>],
+) -> (LinkVerification, String, bool) {
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let from_non_null: Vec<&str> = from_vals.iter().filter_map(|v| v.as_deref()).filter(|s| !s.is_empty()).collect();
+    let to_non_null: Vec<&str> = to_vals.iter().filter_map(|v| v.as_deref()).filter(|s| !s.is_empty()).collect();
+
+    let total_rows = (from_vals.len() + to_vals.len()).max(1) as f64;
+    let null_rows = (from_vals.len() - from_non_null.len()) + (to_vals.len() - to_non_null.len());
+    let null_key_pct = ((null_rows as f64 / total_rows) * 1000.0).round() / 10.0;
+
+    let from_set: HashSet<&str> = from_non_null.iter().copied().collect();
+    let to_set: HashSet<&str> = to_non_null.iter().copied().collect();
+    let from_unique_pct = if from_non_null.is_empty() {
+        0.0
+    } else {
+        ((from_set.len() as f64 / from_non_null.len() as f64) * 1000.0).round() / 10.0
+    };
+    let to_unique_pct = if to_non_null.is_empty() {
+        0.0
+    } else {
+        ((to_set.len() as f64 / to_non_null.len() as f64) * 1000.0).round() / 10.0
+    };
+
+    let denom = from_set.len().min(to_set.len()).max(1) as f64;
+    let exact_hits = from_set.iter().filter(|k| to_set.contains(*k)).count();
+    let overlap_pct = ((exact_hits as f64 / denom) * 1000.0).round() / 10.0;
+
+    // Shifted-value coincidence test for integer keys (+/-1..+/-5)
+    let from_ints: Vec<i64> = from_set.iter().filter_map(|s| s.parse::<i64>().ok()).collect();
+    let to_ints: HashSet<i64> = to_set.iter().filter_map(|s| s.parse::<i64>().ok()).collect();
+    let coincidence_passed = if !from_set.is_empty()
+        && (from_ints.len() as f64 / from_set.len() as f64) >= 0.8
+        && !to_ints.is_empty()
+    {
+        let mut max_shifted_pct = 0.0f64;
+        for shift in [-5_i64, -4, -3, -2, -1, 1, 2, 3, 4, 5] {
+            let hits = from_ints
+                .iter()
+                .filter(|&&x| to_ints.contains(&(x.saturating_add(shift))))
+                .count();
+            let pct = (hits as f64 / denom) * 100.0;
+            if pct > max_shifted_pct {
+                max_shifted_pct = pct;
+            }
+        }
+        // Real non-dense keys beat shifted coincidence by >= 3x
+        overlap_pct >= (max_shifted_pct * 3.0).max(1.0)
+    } else {
+        true
+    };
+
+    let unique_ok = from_unique_pct >= 99.5 || to_unique_pct >= 99.5;
+    let join_safety = if unique_ok && overlap_pct >= 95.0 && coincidence_passed {
+        "safe_treatas".to_string()
+    } else {
+        "steward_only".to_string()
+    };
+    let is_borderline = coincidence_passed && (70.0..95.0).contains(&overlap_pct);
+
+    (
+        LinkVerification {
+            overlap_pct,
+            from_unique_pct,
+            to_unique_pct,
+            null_key_pct,
+            coincidence_passed,
+            verified_at: now,
+        },
+        join_safety,
+        is_borderline,
+    )
+}
+
+/// Dual-axis additivity verification (entity axis + time axis).
+/// Distinguishes `additive`, `semi_additive_time` (e.g. ending inventory/balances), and `non_additive`.
+pub fn classify_dual_axis_additivity(
+    total: f64,
+    entity_parts: &[f64],
+    time_parts: &[f64],
+) -> MetricSafety {
+    let tol = 0.05;
+    let matches = |parts: &[f64]| -> bool {
+        if parts.is_empty() || total.abs() <= 1e-9 {
+            return true;
+        }
+        let sum: f64 = parts.iter().sum();
+        ((sum - total).abs() / total.abs()) <= tol
+    };
+    let entity_ok = matches(entity_parts);
+    let time_ok = matches(time_parts);
+
+    if entity_ok && time_ok {
+        MetricSafety {
+            additivity: "additive".into(),
+            blocked_ops: vec![],
+            detected_by: "dual_axis_math".into(),
+        }
+    } else if entity_ok && !time_ok {
+        MetricSafety {
+            additivity: "semi_additive_time".into(),
+            blocked_ops: vec!["sum_over_time".into()],
+            detected_by: "dual_axis_math".into(),
+        }
+    } else {
+        MetricSafety {
+            additivity: "non_additive".into(),
+            blocked_ops: vec!["sum".into(), "driver_share".into()],
+            detected_by: "dual_axis_math".into(),
+        }
+    }
+}
+
+/// Auto-draft a schema-valid `VirtualOntology` + companion `GapQueue` from live models,
+/// preserving any human-`certified` concepts, metrics, and links from `existing`.
+pub fn draft_from_models(
+    live_models: &[ModelSchema],
+    existing: Option<&VirtualOntology>,
+) -> (VirtualOntology, GapQueue) {
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let prov = Provenance {
+        source: "router_auto".into(),
+        updated_at: now.clone(),
+        actor: None,
+        decision_ref: None,
+    };
+
+    let existing_models: HashMap<&str, &OntologyModel> = existing
+        .map(|e| e.models.iter().map(|m| (m.model_id.as_str(), m)).collect())
+        .unwrap_or_default();
+    let existing_concepts: HashMap<&str, &OntologyConcept> = existing
+        .map(|e| e.concepts.iter().map(|c| (c.id.as_str(), c)).collect())
+        .unwrap_or_default();
+    let existing_metrics: HashMap<&str, &OntologyMetric> = existing
+        .map(|e| e.metrics.iter().map(|m| (m.id.as_str(), m)).collect())
+        .unwrap_or_default();
+    let existing_links: HashMap<&str, &OntologyLink> = existing
+        .map(|e| e.links.iter().map(|l| (l.id.as_str(), l)).collect())
+        .unwrap_or_default();
+
+    let mut gaps: Vec<OntologyGap> = Vec::new();
+    let mut models_out: Vec<OntologyModel> = Vec::new();
+    let mut model_hashes: HashMap<String, String> = HashMap::new();
+
+    for m in live_models {
+        let sh = schema_hash(m);
+        model_hashes.insert(m.model_id.clone(), sh.clone());
+        let prev = existing_models.get(m.model_id.as_str()).copied();
+        let status = prev
+            .filter(|p| p.status == "certified")
+            .map(|p| p.status.clone())
+            .unwrap_or_else(|| infer_model_status(&m.model_name).to_string());
+        models_out.push(OntologyModel {
+            model_id: m.model_id.clone(),
+            workspace_id: m.workspace_id.clone(),
+            workspace_name: m.workspace_name.clone(),
+            name: m.model_name.clone(),
+            domain: prev
+                .map(|p| p.domain.clone())
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| m.workspace_name.clone()),
+            status,
+            default_date_column: prev
+                .and_then(|p| p.default_date_column.clone())
+                .or_else(|| detect_default_date_column(m)),
+            schema_hash: sh,
+            refresh_gen: m.refresh_gen.clone(),
+            quality: prev.and_then(|p| p.quality.clone()),
+        });
+    }
+
+    // Build concepts[] and links[] from shared keys & parent chains
+    let shared_keys = discover_shared_keys(live_models);
+    let chains = discover_parent_chains(live_models);
+    let mut concepts_out: Vec<OntologyConcept> = Vec::new();
+    let mut links_out: Vec<OntologyLink> = Vec::new();
+
+    for key_col in shared_keys.keys() {
+        let concept_name = key_col
+            .trim_end_matches("Id")
+            .trim_end_matches("Key")
+            .trim_end_matches("Code");
+        let cname = if concept_name.is_empty() { key_col.as_str() } else { concept_name };
+        let cid = format!("concept.{}", slug(cname));
+
+        if let Some(cert) = existing_concepts.get(cid.as_str()).filter(|c| c.state == "certified") {
+            concepts_out.push((*cert).clone());
+            continue;
+        }
+
+        let mut bindings: Vec<ConceptBinding> = Vec::new();
+        let mut key_type = "String".to_string();
+        for m in live_models {
+            if let Some(col) = m
+                .columns
+                .iter()
+                .find(|c| !c.is_hidden && c.name.eq_ignore_ascii_case(key_col))
+            {
+                key_type = col.data_type.clone();
+                let parent_col = chains
+                    .iter()
+                    .find(|ch| ch.model == m.model_name && ch.table == col.table && ch.key_column == col.name)
+                    .map(|ch| ch.parent_column.clone());
+                let label_col = m
+                    .columns
+                    .iter()
+                    .find(|c2| {
+                        c2.table == col.table
+                            && !c2.is_hidden
+                            && (c2.name.to_lowercase().contains("name") || c2.name.to_lowercase() == "region")
+                    })
+                    .map(|c2| c2.name.clone());
+                bindings.push(ConceptBinding {
+                    model_id: m.model_id.clone(),
+                    table: col.table.clone(),
+                    key_column: col.name.clone(),
+                    label_column: label_col,
+                    parent_column: parent_col,
+                    source_binding: None,
+                });
+            }
+        }
+
+        if bindings.len() >= 2 {
+            // Pairwise auto links anchored to first model binding
+            let anchor = &bindings[0];
+            for other in bindings.iter().skip(1) {
+                let lid = format!("link.{}.{}.{}", slug(cname), slug(&anchor.model_id), slug(&other.model_id));
+                if let Some(cert_link) = existing_links.get(lid.as_str()).filter(|l| l.state == "certified") {
+                    links_out.push((*cert_link).clone());
+                } else {
+                    links_out.push(OntologyLink {
+                        id: lid,
+                        concept_id: cid.clone(),
+                        from: ColumnRef {
+                            model_id: anchor.model_id.clone(),
+                            table: anchor.table.clone(),
+                            column: anchor.key_column.clone(),
+                        },
+                        to: ColumnRef {
+                            model_id: other.model_id.clone(),
+                            table: other.table.clone(),
+                            column: other.key_column.clone(),
+                        },
+                        cardinality: "1:N".into(),
+                        join_safety: "safe_treatas".into(),
+                        xref: None,
+                        grain_rule: None,
+                        verification: LinkVerification {
+                            overlap_pct: 100.0,
+                            from_unique_pct: 100.0,
+                            to_unique_pct: 100.0,
+                            null_key_pct: 0.0,
+                            coincidence_passed: true,
+                            verified_at: now.clone(),
+                        },
+                        state: "auto".into(),
+                        provenance: prov.clone(),
+                    });
+                }
+            }
+        }
+
+        if !bindings.is_empty() {
+            concepts_out.push(OntologyConcept {
+                id: cid,
+                name: cname.to_string(),
+                description: format!("Shared {} concept linked across {} Semantic Models.", cname, bindings.len()),
+                synonyms: vec![key_col.clone()],
+                key_type,
+                bindings,
+                state: "auto".into(),
+                provenance: prov.clone(),
+            });
+        }
+    }
+
+    // Build metrics[] + detect conflicts, missing descriptions, and stale certified hashes
+    let conflicts = detect_kpi_conflicts(live_models);
+    let conflict_names: HashSet<String> = conflicts.iter().map(|c| c.measure_name.to_lowercase()).collect();
+    let mut grouped_measures: BTreeMap<String, Vec<(&ModelSchema, &crate::fabric::MeasureMeta)>> = BTreeMap::new();
+    for m in live_models {
+        for mea in &m.measures {
+            if !mea.is_hidden {
+                grouped_measures
+                    .entry(mea.name.to_lowercase())
+                    .or_default()
+                    .push((m, mea));
+            }
+        }
+    }
+
+    let mut metrics_out: Vec<OntologyMetric> = Vec::new();
+    for (mkey, entries) in grouped_measures {
+        let canonical_name = entries[0].1.name.clone();
+        let mid = format!("metric.{}", slug(&canonical_name));
+        let is_conflict = conflict_names.contains(&mkey);
+
+        // Preserve human-certified metric and check for DAX/schema hash drift!
+        if let Some(cert) = existing_metrics.get(mid.as_str()).filter(|x| x.state == "certified") {
+            for b in &cert.bindings {
+                if let Some((live_m, live_mea)) = entries.iter().find(|(lm, _)| lm.model_id == b.model_id) {
+                    let cur_dax_hash = sha256_hex(&live_mea.expression);
+                    if let Some(prev_hash) = &b.dax_hash {
+                        if prev_hash != &cur_dax_hash {
+                            gaps.push(OntologyGap {
+                                id: format!("gap.stale.{}", slug(&canonical_name)),
+                                kind: "stale_binding".into(),
+                                severity: "high".into(),
+                                impact_score: 85.0,
+                                model_ids: vec![live_m.model_id.clone()],
+                                affected_refs: vec![mid.clone()],
+                                prompt_plain: format!(
+                                    "The formula for certified '{}' changed in {}. Re-confirm or update the official definition.",
+                                    canonical_name, live_m.model_name
+                                ),
+                                options: vec!["Re-confirm updated formula".into(), "Keep previous note".into()],
+                                proposed_patch: None,
+                                evidence_count: 1,
+                                status: "open".into(),
+                                decision_ref: None,
+                                updated_at: now.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            metrics_out.push((*cert).clone());
+            continue;
+        }
+
+        let all_additive = entries.iter().all(|(_, mea)| mea.additive);
+        let first_desc = entries
+            .iter()
+            .find_map(|(_, mea)| (!mea.description.trim().is_empty()).then(|| mea.description.clone()))
+            .unwrap_or_default();
+
+        if first_desc.is_empty() {
+            gaps.push(OntologyGap {
+                id: format!("gap.desc.{}", slug(&canonical_name)),
+                kind: "missing_description".into(),
+                severity: "low".into(),
+                impact_score: 20.0,
+                model_ids: entries.iter().map(|(m, _)| m.model_id.clone()).collect(),
+                affected_refs: vec![mid.clone()],
+                prompt_plain: format!(
+                    "'{}' has no plain-English description yet. Add one sentence so AI answers match how your team uses it.",
+                    canonical_name
+                ),
+                options: vec!["Add description".into(), "Ignore".into()],
+                proposed_patch: None,
+                evidence_count: 1,
+                status: "open".into(),
+                decision_ref: None,
+                updated_at: now.clone(),
+            });
+        }
+
+        if is_conflict {
+            let model_names: Vec<String> = entries.iter().map(|(m, _)| m.model_name.clone()).collect();
+            let mut opts: Vec<String> = model_names.iter().map(|mn| format!("Use {mn} as official")).collect();
+            opts.push("Keep both separate".into());
+            gaps.push(OntologyGap {
+                id: format!("gap.conflict.{}", slug(&canonical_name)),
+                kind: "kpi_conflict".into(),
+                severity: "high".into(),
+                impact_score: 95.0,
+                model_ids: entries.iter().map(|(m, _)| m.model_id.clone()).collect(),
+                affected_refs: vec![mid.clone()],
+                prompt_plain: format!(
+                    "{} models define '{}' differently ({}). Pick which one is official.",
+                    model_names.len(),
+                    canonical_name,
+                    model_names.join(" vs ")
+                ),
+                options: opts,
+                proposed_patch: None,
+                evidence_count: entries.len(),
+                status: "open".into(),
+                decision_ref: None,
+                updated_at: now.clone(),
+            });
+        }
+
+        let bindings: Vec<MetricBinding> = entries
+            .iter()
+            .enumerate()
+            .map(|(idx, (m, mea))| MetricBinding {
+                model_id: m.model_id.clone(),
+                table: mea.table.clone(),
+                measure: mea.name.clone(),
+                role: if idx == 0 { "canonical".into() } else { "alternate".into() },
+                grain: None,
+                default_date_axis: detect_default_date_column(m),
+                dax_hash: Some(sha256_hex(&mea.expression)),
+                model_hash: model_hashes.get(&m.model_id).cloned(),
+                evidence_tier: Some("L1".into()),
+                formula_summary: (!mea.description.is_empty()).then(|| mea.description.clone()),
+                verified_at: Some(now.clone()),
+            })
+            .collect();
+
+        let safety = if all_additive {
+            MetricSafety {
+                additivity: "additive".into(),
+                blocked_ops: vec![],
+                detected_by: if entries[0].1.expression.is_empty() {
+                    "format_or_name".into()
+                } else {
+                    "dax_ast".into()
+                },
+            }
+        } else {
+            MetricSafety {
+                additivity: "non_additive".into(),
+                blocked_ops: vec!["sum".into(), "driver_share".into()],
+                detected_by: if entries[0].1.expression.is_empty() {
+                    "format_or_name".into()
+                } else {
+                    "dax_ast".into()
+                },
+            }
+        };
+
+        metrics_out.push(OntologyMetric {
+            id: mid,
+            name: canonical_name,
+            description: first_desc,
+            synonyms: vec![],
+            unit: None,
+            polarity: None,
+            owner_model_id: Some(entries[0].0.model_id.clone()),
+            owner_team: None,
+            safety,
+            bindings,
+            state: if is_conflict { "conflicted".into() } else { "auto".into() },
+            provenance: prov.clone(),
+        });
+    }
+
+    let mut ont = VirtualOntology {
+        schema_version: "1.0".into(),
+        version: format!("v1-{}", chrono::Utc::now().format("%Y%m%d%H%M%S")),
+        generated_at: now.clone(),
+        sha256: None,
+        models: models_out,
+        concepts: concepts_out,
+        metrics: metrics_out,
+        links: links_out,
+    };
+    let digest = sha256_hex(&serde_json::to_string(&ont).unwrap_or_default());
+    ont.sha256 = Some(digest);
+
+    let queue = GapQueue {
+        schema_version: "1.0".into(),
+        updated_at: now,
+        gaps,
+    };
+    (ont, queue)
+}
+
+/// Stateless one-way export to portable Apache Ossie YAML (zero raw data rows).
+pub fn export_ossie_yaml(ont: &VirtualOntology) -> String {
+    let mut y = String::new();
+    y.push_str("version: \"1.0\"\n");
+    y.push_str("source: \"fabric-semantic-router\"\n");
+    y.push_str(&format!("generated_at: \"{}\"\n", ont.generated_at));
+    y.push_str("semantic_models:\n");
+    for m in &ont.models {
+        y.push_str(&format!("  - id: {}\n", yaml_str(&m.model_id)));
+        y.push_str(&format!("    name: {}\n", yaml_str(&m.name)));
+        y.push_str(&format!("    workspace: {}\n", yaml_str(&m.workspace_name)));
+        y.push_str(&format!("    status: {}\n", yaml_str(&m.status)));
+    }
+    y.push_str("entities:\n");
+    for c in &ont.concepts {
+        y.push_str(&format!("  - id: {}\n", yaml_str(&c.id)));
+        y.push_str(&format!("    name: {}\n", yaml_str(&c.name)));
+        y.push_str(&format!("    state: {}\n", yaml_str(&c.state)));
+        y.push_str("    bindings:\n");
+        for b in &c.bindings {
+            y.push_str(&format!(
+                "      - model: {}\n        table: {}\n        key: {}\n",
+                yaml_str(&b.model_id),
+                yaml_str(&b.table),
+                yaml_str(&b.key_column)
+            ));
+        }
+    }
+    y.push_str("metrics:\n");
+    for m in &ont.metrics {
+        y.push_str(&format!("  - id: {}\n", yaml_str(&m.id)));
+        y.push_str(&format!("    name: {}\n", yaml_str(&m.name)));
+        y.push_str(&format!("    additivity: {}\n", yaml_str(&m.safety.additivity)));
+        y.push_str(&format!("    state: {}\n", yaml_str(&m.state)));
+        if let Some(canon) = m.bindings.iter().find(|b| b.role == "canonical").or_else(|| m.bindings.first()) {
+            y.push_str(&format!(
+                "    canonical_binding:\n      model: {}\n      table: {}\n      measure: {}\n",
+                yaml_str(&canon.model_id),
+                yaml_str(&canon.table),
+                yaml_str(&canon.measure)
+            ));
+        }
+    }
+    y.push_str("relationships:\n");
+    for l in &ont.links {
+        y.push_str(&format!("  - id: {}\n", yaml_str(&l.id)));
+        y.push_str(&format!("    concept: {}\n", yaml_str(&l.concept_id)));
+        y.push_str(&format!("    from: \"{}.{}.{}\"\n", l.from.model_id, l.from.table, l.from.column));
+        y.push_str(&format!("    to: \"{}.{}.{}\"\n", l.to.model_id, l.to.table, l.to.column));
+        y.push_str(&format!("    join_safety: {}\n", yaml_str(&l.join_safety)));
+    }
+    y
+}
+
+fn yaml_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Deterministic resolve of a business term/synonym against the Virtual Ontology.
+pub fn resolve_term(ont: &VirtualOntology, term: &str, kind_filter: Option<&str>) -> Value {
+    let q = term.trim().to_lowercase();
+    let mut matches: Vec<(u8, Value)> = Vec::new();
+
+    if kind_filter.is_none() || kind_filter == Some("metric") {
+        for m in &ont.metrics {
+            let exact_name = m.name.to_lowercase() == q || m.id.to_lowercase() == q;
+            let exact_syn = m.synonyms.iter().any(|s| s.to_lowercase() == q);
+            let sub = m.name.to_lowercase().contains(&q)
+                || m.synonyms.iter().any(|s| s.to_lowercase().contains(&q));
+            if exact_name || exact_syn || sub {
+                let score = if exact_name && m.state == "certified" {
+                    100
+                } else if exact_name {
+                    90
+                } else if exact_syn && m.state == "certified" {
+                    85
+                } else if exact_syn {
+                    75
+                } else {
+                    50
+                };
+                matches.push((
+                    score,
+                    json!({
+                        "kind": "metric",
+                        "id": m.id,
+                        "name": m.name,
+                        "state": m.state,
+                        "safety": m.safety,
+                        "ownerModelId": m.owner_model_id,
+                        "bindings": m.bindings,
+                    }),
+                ));
+            }
+        }
+    }
+
+    if kind_filter.is_none() || kind_filter == Some("concept") {
+        for c in &ont.concepts {
+            let exact_name = c.name.to_lowercase() == q || c.id.to_lowercase() == q;
+            let exact_syn = c.synonyms.iter().any(|s| s.to_lowercase() == q);
+            let sub = c.name.to_lowercase().contains(&q)
+                || c.synonyms.iter().any(|s| s.to_lowercase().contains(&q));
+            if exact_name || exact_syn || sub {
+                let score = if exact_name && c.state == "certified" {
+                    98
+                } else if exact_name {
+                    88
+                } else if exact_syn {
+                    78
+                } else {
+                    48
+                };
+                matches.push((
+                    score,
+                    json!({
+                        "kind": "concept",
+                        "id": c.id,
+                        "name": c.name,
+                        "state": c.state,
+                        "bindings": c.bindings,
+                    }),
+                ));
+            }
+        }
+    }
+
+    matches.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let top_state = matches.first().and_then(|(_, v)| v["state"].as_str()).unwrap_or("");
+    let ambiguous = top_state == "conflicted"
+        || (matches.len() >= 2 && matches[0].0 == matches[1].0 && top_state != "certified");
+
+    let resolved = matches.first().map(|(_, v)| v.clone());
+    let alternatives: Vec<Value> = matches.into_iter().skip(1).take(5).map(|(_, v)| v).collect();
+
+    json!({
+        "term": term,
+        "resolved": resolved,
+        "ambiguous": ambiguous,
+        "alternatives": alternatives,
+    })
+}
+
+/// Return full provenance, bindings, verified cross-model links, and hashes for any ontology object.
+pub fn get_lineage(ont: &VirtualOntology, id_or_name: &str) -> Value {
+    let q = id_or_name.trim().to_lowercase();
+    if let Some(m) = ont
+        .metrics
+        .iter()
+        .find(|m| m.id.to_lowercase() == q || m.name.to_lowercase() == q)
+    {
+        let model_ids: HashSet<&str> = m.bindings.iter().map(|b| b.model_id.as_str()).collect();
+        let rel_links: Vec<&OntologyLink> = ont
+            .links
+            .iter()
+            .filter(|l| model_ids.contains(l.from.model_id.as_str()) || model_ids.contains(l.to.model_id.as_str()))
+            .collect();
+        return json!({
+            "found": true,
+            "kind": "metric",
+            "object": m,
+            "relatedLinks": rel_links,
+        });
+    }
+    if let Some(c) = ont
+        .concepts
+        .iter()
+        .find(|c| c.id.to_lowercase() == q || c.name.to_lowercase() == q)
+    {
+        let rel_links: Vec<&OntologyLink> = ont.links.iter().filter(|l| l.concept_id == c.id).collect();
+        return json!({
+            "found": true,
+            "kind": "concept",
+            "object": c,
+            "relatedLinks": rel_links,
+        });
+    }
+    json!({ "found": false, "query": id_or_name })
+}

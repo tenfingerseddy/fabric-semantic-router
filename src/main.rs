@@ -1,10 +1,13 @@
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use fabric_semantic_router::auth::AuthProvider;
 use fabric_semantic_router::cache::shared_cache;
 use fabric_semantic_router::engine::{RouterEngine, SingleQuerySpec};
 use fabric_semantic_router::fabric::FabricClient;
+use fabric_semantic_router::http::serve_http;
 use fabric_semantic_router::mcp::serve_stdio;
+use fabric_semantic_router::ontology;
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
@@ -16,6 +19,14 @@ struct Cli {
     /// Optional workspace name or ID filter.
     #[arg(long, global = true)]
     workspace: Option<String>,
+
+    /// Optional path to a Virtual Ontology JSON overlay (hot-reloaded on change).
+    #[arg(long, global = true)]
+    ontology: Option<PathBuf>,
+
+    /// Optional local HTTP JSON sidecar address (e.g. 127.0.0.1:8787) instead of stdio MCP.
+    #[arg(long, global = true)]
+    http: Option<String>,
 
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -31,6 +42,17 @@ enum Cmd {
     /// Discover live workspaces, Semantic Models, measures, shared keys, and KPI conflicts.
     Discover {
         query: Option<String>,
+        #[arg(long)]
+        refresh: bool,
+        /// Write auto-drafted ontology.v1.json and gaps.v1.json into this directory.
+        #[arg(long = "draft-ontology")]
+        draft_ontology: Option<PathBuf>,
+    },
+    /// Export the Virtual Ontology to an open standard format (stateless, zero raw rows).
+    Export {
+        /// Target format (currently: ossie).
+        #[arg(long, default_value = "ossie")]
+        format: String,
         #[arg(long)]
         refresh: bool,
     },
@@ -79,15 +101,54 @@ async fn main() -> Result<()> {
 
     let fabric = FabricClient::new(http, auth);
     let cache = shared_cache(None)?;
-    let engine = RouterEngine::new(fabric, cache, cli.workspace.clone());
+    let engine = RouterEngine::new(fabric, cache, cli.workspace.clone())
+        .with_ontology_path(cli.ontology.clone());
 
     match cli.cmd {
-        None => serve_stdio(engine).await,
-        Some(Cmd::Discover { query, refresh }) => {
+        None => {
+            if let Some(addr) = cli.http.as_deref() {
+                serve_http(engine, addr).await
+            } else {
+                serve_stdio(engine).await
+            }
+        }
+        Some(Cmd::Discover {
+            query,
+            refresh,
+            draft_ontology,
+        }) => {
+            if let Some(out_dir) = draft_ontology {
+                std::fs::create_dir_all(&out_dir)?;
+                let drafted = engine.draft_ontology(refresh).await?;
+                let ont_path = out_dir.join("ontology.v1.json");
+                let gaps_path = out_dir.join("gaps.v1.json");
+                std::fs::write(&ont_path, serde_json::to_string_pretty(&drafted["ontology"])?)?;
+                std::fs::write(&gaps_path, serde_json::to_string_pretty(&drafted["gaps"])?)?;
+                let summary = serde_json::json!({
+                    "ontology_path": ont_path,
+                    "gaps_path": gaps_path,
+                    "models": drafted["ontology"]["models"].as_array().map(|a| a.len()).unwrap_or(0),
+                    "concepts": drafted["ontology"]["concepts"].as_array().map(|a| a.len()).unwrap_or(0),
+                    "metrics": drafted["ontology"]["metrics"].as_array().map(|a| a.len()).unwrap_or(0),
+                    "links": drafted["ontology"]["links"].as_array().map(|a| a.len()).unwrap_or(0),
+                    "gaps": drafted["gaps"]["gaps"].as_array().map(|a| a.len()).unwrap_or(0),
+                    "elapsed_ms": drafted["elapsed_ms"],
+                });
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+                return Ok(());
+            }
             let out = engine
                 .discover(query.as_deref(), cli.workspace.as_deref(), refresh)
                 .await?;
             println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        Some(Cmd::Export { format, refresh }) => {
+            if !format.eq_ignore_ascii_case("ossie") {
+                bail!("Unsupported export format '{format}'. Supported formats: ossie");
+            }
+            let ont = engine.current_ontology(refresh).await?;
+            print!("{}", ontology::export_ossie_yaml(&ont));
             Ok(())
         }
         Some(Cmd::Peek {

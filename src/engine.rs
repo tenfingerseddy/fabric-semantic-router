@@ -7,12 +7,14 @@ use crate::dax::{
     discover_shared_keys, quote_table, split_table_column, validate_readonly_dax, FilterSpec,
 };
 use crate::fabric::{FabricClient, ModelSchema};
+use crate::ontology::{self, MetricSafety, VirtualOntology};
 use anyhow::{anyhow, bail, Result};
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CrossModelFilter {
@@ -64,11 +66,15 @@ fn default_max_rows() -> usize {
     500
 }
 
+type OntologyCache = Arc<tokio::sync::RwLock<Option<(VirtualOntology, Option<SystemTime>)>>>;
+
 #[derive(Clone)]
 pub struct RouterEngine {
     fabric: FabricClient,
     cache: Arc<LocalCache>,
     workspace_filter: Option<String>,
+    ontology_path: Option<PathBuf>,
+    ontology_state: OntologyCache,
 }
 
 impl RouterEngine {
@@ -81,7 +87,63 @@ impl RouterEngine {
             fabric,
             cache,
             workspace_filter,
+            ontology_path: None,
+            ontology_state: Arc::new(tokio::sync::RwLock::new(None)),
         }
+    }
+
+    pub fn with_ontology_path(mut self, path: Option<PathBuf>) -> Self {
+        self.ontology_path = path;
+        self
+    }
+
+    /// Load or hot-reload the Virtual Ontology overlay (or auto-draft in memory if no file is set),
+    /// keeping SQLite FTS5 `ontology_fts` in sync for < 2 ms search.
+    pub async fn current_ontology(&self, refresh: bool) -> Result<VirtualOntology> {
+        if let Some(path) = &self.ontology_path {
+            let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+            if !refresh {
+                let guard = self.ontology_state.read().await;
+                if let Some((ont, saved_mtime)) = guard.as_ref() {
+                    if *saved_mtime == mtime {
+                        return Ok(ont.clone());
+                    }
+                }
+            }
+            let ont = ontology::load_ontology_file(path)?;
+            self.cache.index_ontology(&ont)?;
+            *self.ontology_state.write().await = Some((ont.clone(), mtime));
+            return Ok(ont);
+        }
+
+        if !refresh {
+            let guard = self.ontology_state.read().await;
+            if let Some((ont, _)) = guard.as_ref() {
+                return Ok(ont.clone());
+            }
+        }
+        let models = self.ensure_catalog(refresh, None).await?;
+        let (ont, _) = ontology::draft_from_models(&models, None);
+        self.cache.index_ontology(&ont)?;
+        *self.ontology_state.write().await = Some((ont.clone(), None));
+        Ok(ont)
+    }
+
+    async fn ontology_metric_safety(&self, model_id: &str, measure_name: &str) -> Option<MetricSafety> {
+        let ont = if self.ontology_path.is_some() {
+            self.current_ontology(false).await.ok()?
+        } else {
+            self.ontology_state.read().await.as_ref().map(|(o, _)| o.clone())?
+        };
+        ont.metrics
+            .iter()
+            .find(|m| {
+                m.bindings.iter().any(|b| {
+                    b.model_id.eq_ignore_ascii_case(model_id)
+                        && b.measure.eq_ignore_ascii_case(measure_name)
+                }) || m.name.eq_ignore_ascii_case(measure_name)
+            })
+            .map(|m| m.safety.clone())
     }
 
     pub async fn ensure_catalog(&self, force_refresh: bool, ws_override: Option<&str>) -> Result<Vec<ModelSchema>> {
@@ -152,7 +214,34 @@ impl RouterEngine {
     ) -> Result<Value> {
         let t0 = Instant::now();
         let user_hash = self.fabric.auth().user_hash().await?;
-        let models = self.ensure_catalog(refresh, workspace).await?;
+        let mut models = self.ensure_catalog(refresh, workspace).await?;
+        let overlay = if self.ontology_path.is_some() {
+            Some(self.current_ontology(refresh).await?)
+        } else {
+            None
+        };
+
+        if let Some(ont) = &overlay {
+            let status_rank = |model_id: &str| -> u8 {
+                ont.models
+                    .iter()
+                    .find(|om| om.model_id.eq_ignore_ascii_case(model_id))
+                    .map(|om| match om.status.as_str() {
+                        "certified" => 0,
+                        "promoted" => 1,
+                        "working" => 2,
+                        "deprecated" => 3,
+                        _ => 2,
+                    })
+                    .unwrap_or(2)
+            };
+            models.sort_by(|a, b| {
+                status_rank(&a.model_id)
+                    .cmp(&status_rank(&b.model_id))
+                    .then((&a.workspace_name, &a.model_name).cmp(&(&b.workspace_name, &b.model_name)))
+            });
+        }
+
         let shared_keys = discover_shared_keys(&models);
         let parent_chains = discover_parent_chains(&models);
         let kpi_conflicts = detect_kpi_conflicts(&models);
@@ -162,10 +251,22 @@ impl RouterEngine {
         } else {
             Vec::new()
         };
+        let ontology_matches = if overlay.is_some() {
+            if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
+                self.cache.search_ontology_fts(q, None, 15)?
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
 
         let compact_models: Vec<Value> = models
             .iter()
             .map(|m| {
+                let om_opt = overlay
+                    .as_ref()
+                    .and_then(|o| o.models.iter().find(|om| om.model_id.eq_ignore_ascii_case(&m.model_id)));
                 let visible_tables: Vec<&str> = m
                     .tables
                     .iter()
@@ -177,15 +278,26 @@ impl RouterEngine {
                     .iter()
                     .filter(|x| !x.is_hidden)
                     .map(|x| {
+                        let ov_safety = overlay.as_ref().and_then(|o| {
+                            o.metrics.iter().find(|om| {
+                                om.bindings.iter().any(|b| {
+                                    b.model_id.eq_ignore_ascii_case(&m.model_id)
+                                        && b.measure.eq_ignore_ascii_case(&x.name)
+                                })
+                            })
+                        });
+                        let effective_additive = ov_safety
+                            .map(|om| om.safety.additivity == "additive")
+                            .unwrap_or(x.additive);
                         json!({
                             "name": x.name,
                             "table": x.table,
-                            "additive": x.additive,
+                            "additive": effective_additive,
                             "description": x.description,
                         })
                     })
                     .collect();
-                json!({
+                let mut item = json!({
                     "model": m.model_name,
                     "workspace": m.workspace_name,
                     "refresh_gen": m.refresh_gen,
@@ -193,14 +305,23 @@ impl RouterEngine {
                     "measure_count": visible_measures.len(),
                     "measures": visible_measures,
                     "relationship_count": m.relationships.len(),
-                })
+                });
+                if let Some(om) = om_opt {
+                    item["status"] = json!(om.status);
+                    if let Some(dc) = &om.default_date_column {
+                        item["default_date_column"] = json!(dc);
+                    }
+                }
+                item
             })
             .collect();
 
         Ok(json!({
             "model_count": compact_models.len(),
+            "ontology_loaded": overlay.is_some(),
             "models": compact_models,
             "matches": hits,
+            "ontology_matches": ontology_matches,
             "auto_shared_keys": shared_keys,
             "auto_parent_chains": parent_chains,
             "kpi_conflicts": kpi_conflicts,
@@ -561,6 +682,31 @@ impl RouterEngine {
                     "elapsed_ms": elapsed_ms(t0),
                 });
             }
+            // Enforce certified/overlay non_additive SUM/SUMX blocks even if model DAX was hidden
+            if self.ontology_path.is_some() {
+                let upper = raw_dax.to_uppercase();
+                if upper.contains("SUM(") || upper.contains("SUMX(") {
+                    for m in &schema.measures {
+                        let bracket = format!("[{}]", m.name.to_uppercase());
+                        if upper.contains(&bracket) {
+                            if let Some(safety) = self.ontology_metric_safety(&schema.model_id, &m.name).await {
+                                if safety.additivity == "non_additive" {
+                                    return json!({
+                                        "ok": false,
+                                        "blocked": true,
+                                        "model": schema.model_name,
+                                        "error": format!(
+                                            "Blocked by ontology safety: '{}' is marked non_additive ({}), so SUM/SUMX is refused.",
+                                            m.name, safety.detected_by
+                                        ),
+                                        "elapsed_ms": elapsed_ms(t0),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             (raw_dax.trim().to_string(), format!("Executed read-only DAX against {}.", schema.model_name))
         } else {
             // Auto-resolve fuzzy string filter spellings against user-scoped dim_cache (<0.1ms, zero extra calls)
@@ -810,8 +956,25 @@ impl RouterEngine {
             }));
         }
 
-        // 3. Refuse misleading sum-of-parts breakdown on non-additive ratios/distinct counts!
-        if !measure.additive {
+        // 3. Refuse misleading sum-of-parts breakdown on non-additive ratios/distinct counts (model OR ontology overlay)!
+        let ont_safety = self.ontology_metric_safety(&schema.model_id, &measure.name).await;
+        let overlay_non_additive = ont_safety
+            .as_ref()
+            .map(|s| s.additivity == "non_additive")
+            .unwrap_or(false);
+        if !measure.additive || overlay_non_additive {
+            let reason = if overlay_non_additive {
+                format!(
+                    "'{}' is marked non_additive in the Virtual Ontology ({}). Parts do not sum to the total, so driver shares are refused.",
+                    measure.name,
+                    ont_safety.as_ref().map(|s| s.detected_by.as_str()).unwrap_or("steward")
+                )
+            } else {
+                format!(
+                    "'{}' is non-additive (auto-detected from DAX: {}). Parts do not sum to the total, so driver shares are refused to prevent misleading numbers.",
+                    measure.name, measure.expression
+                )
+            };
             let mut out = json!({
                 "model": schema.model_name,
                 "measure": measure.name,
@@ -820,10 +983,7 @@ impl RouterEngine {
                 "value": cell_val,
                 "contributors": {
                     "skipped": true,
-                    "reason": format!(
-                        "'{}' is non-additive (auto-detected from DAX: {}). Parts do not sum to the total, so driver shares are refused to prevent misleading numbers.",
-                        measure.name, measure.expression
-                    )
+                    "reason": reason
                 },
                 "elapsed_ms": elapsed_ms(t0),
             });
@@ -1107,6 +1267,66 @@ impl RouterEngine {
             },
             "elapsed_ms": elapsed_ms(t0),
         }))
+    }
+
+    /// Auto-draft a schema-valid Virtual Ontology + companion Gap Queue from live models,
+    /// preserving any existing human-certified items from `--ontology` if configured.
+    pub async fn draft_ontology(&self, refresh: bool) -> Result<Value> {
+        let t0 = Instant::now();
+        let existing = self
+            .ontology_path
+            .as_deref()
+            .filter(|p| p.exists())
+            .and_then(|p| ontology::load_ontology_file(p).ok());
+        let models = self.ensure_catalog(refresh, None).await?;
+        let (ont, gaps) = ontology::draft_from_models(&models, existing.as_ref());
+        self.cache.index_ontology(&ont)?;
+        *self.ontology_state.write().await = Some((ont.clone(), None));
+        Ok(json!({
+            "ontology": ont,
+            "gaps": gaps,
+            "elapsed_ms": elapsed_ms(t0),
+        }))
+    }
+
+    /// Tool 5: `ontology_search` — < 2 ms FTS5 search across Virtual Ontology collections and synonyms.
+    pub async fn ontology_search(
+        &self,
+        query: &str,
+        kind: Option<&str>,
+        limit: usize,
+    ) -> Result<Value> {
+        let t0 = Instant::now();
+        let ont = self.current_ontology(false).await?;
+        let matches = self.cache.search_ontology_fts(query, kind, limit)?;
+        Ok(json!({
+            "query": query,
+            "kind": kind,
+            "ontology_version": ont.version,
+            "count": matches.len(),
+            "matches": matches,
+            "elapsed_ms": elapsed_ms(t0),
+        }))
+    }
+
+    /// Tool 6: `ontology_resolve` — deterministic business-term resolution preferring certified items.
+    pub async fn ontology_resolve(&self, term: &str, kind: Option<&str>) -> Result<Value> {
+        let t0 = Instant::now();
+        let ont = self.current_ontology(false).await?;
+        let mut res = ontology::resolve_term(&ont, term, kind);
+        res["ontology_version"] = json!(ont.version);
+        res["elapsed_ms"] = json!(elapsed_ms(t0));
+        Ok(res)
+    }
+
+    /// Tool 7: `ontology_lineage` — full provenance, model bindings, hashes, and verified links.
+    pub async fn ontology_lineage(&self, id_or_name: &str) -> Result<Value> {
+        let t0 = Instant::now();
+        let ont = self.current_ontology(false).await?;
+        let mut res = ontology::get_lineage(&ont, id_or_name);
+        res["ontology_version"] = json!(ont.version);
+        res["elapsed_ms"] = json!(elapsed_ms(t0));
+        Ok(res)
     }
 }
 

@@ -15,7 +15,12 @@ use fabric_semantic_router::{
     dax::FilterSpec,
     engine::{bfs_chain_ids, CrossModelFilter, RouterEngine, SingleQuerySpec},
     fabric::FabricClient,
+    http::build_router,
     mcp::handle_rpc,
+    ontology::{
+        classify_dual_axis_additivity, draft_from_models, export_ossie_yaml, verify_link_overlap,
+        VirtualOntology,
+    },
 };
 use serde_json::{json, Value};
 use std::sync::{
@@ -458,7 +463,19 @@ async fn full_24_check_suite_and_speed_bars() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["discover", "peek", "query", "explain"], "check 23: exact 4 MCP tools");
+    assert_eq!(
+        names,
+        vec![
+            "discover",
+            "peek",
+            "query",
+            "explain",
+            "ontology_search",
+            "ontology_resolve",
+            "ontology_lineage"
+        ],
+        "check 23: exact 7 read-only MCP tools"
+    );
 
     let call = handle_rpc(
         &eng_a,
@@ -625,13 +642,278 @@ async fn full_24_check_suite_and_speed_bars() {
     .unwrap();
     assert!(mcp_var["result"]["content"][0]["text"].as_str().unwrap().contains("variance_drivers"), "check 32: MCP explain compare_filters");
 
+    // Check 33: draft_ontology produces 4 schema-valid collections + separate Gap Queue
+    let drafted = eng_a.draft_ontology(false).await.unwrap();
+    let ont_val = drafted["ontology"].clone();
+    let gaps_val = drafted["gaps"].clone();
+    assert_eq!(ont_val["schemaVersion"], "1.0", "check 33: ontology schemaVersion");
+    assert!(ont_val["models"].as_array().unwrap().len() >= 2, "check 33: models drafted");
+    assert!(!ont_val["concepts"].as_array().unwrap().is_empty(), "check 33: concepts drafted");
+    assert!(!ont_val["metrics"].as_array().unwrap().is_empty(), "check 33: metrics drafted");
+    assert!(!ont_val["links"].as_array().unwrap().is_empty(), "check 33: links drafted");
+    let has_kpi_gap = gaps_val["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g["kind"] == "kpi_conflict" && g["promptPlain"].as_str().unwrap_or("").contains("Net Revenue"));
+    assert!(has_kpi_gap, "check 33: separate Gap Queue captures Net Revenue kpi_conflict");
+
+    // Check 34: Re-drafting preserves human-certified metrics & emits stale_binding on DAX drift
+    let mut cert_ont: VirtualOntology = serde_json::from_value(ont_val.clone()).unwrap();
+    let cert_metric = cert_ont
+        .metrics
+        .iter_mut()
+        .find(|m| m.name == "Total Annual Cost")
+        .unwrap();
+    cert_metric.state = "certified".into();
+    cert_metric.synonyms = vec!["opex".into(), "run rate cost".into()];
+    cert_metric.provenance.source = "steward".into();
+    cert_metric.bindings[0].dax_hash = Some("drifted_old_hash_000".into());
+    let live_models = eng_a.ensure_catalog(false, None).await.unwrap();
+    let (redrafted, redrafted_gaps) = draft_from_models(&live_models, Some(&cert_ont));
+    let kept_cert = redrafted
+        .metrics
+        .iter()
+        .find(|m| m.name == "Total Annual Cost")
+        .unwrap();
+    assert_eq!(kept_cert.state, "certified", "check 34: certified metric preserved on re-draft");
+    assert!(kept_cert.synonyms.contains(&"opex".to_string()), "check 34: certified synonyms preserved");
+    assert!(
+        redrafted_gaps.gaps.iter().any(|g| g.kind == "stale_binding"),
+        "check 34: stale_binding emitted when certified daxHash drifted"
+    );
+
+    // Check 35: NVIDIA shifted-value dense-key coincidence guard
+    let dense_a: Vec<Option<String>> = (1..=500).map(|i| Some(i.to_string())).collect();
+    let dense_b: Vec<Option<String>> = (1..=500).map(|i| Some(i.to_string())).collect();
+    let (dense_ver, dense_safety, _) = verify_link_overlap(&dense_a, &dense_b);
+    assert!(!dense_ver.coincidence_passed, "check 35: dense 1..500 surrogate integers fail coincidence guard");
+    assert_eq!(dense_safety, "steward_only", "check 35: dense integers downgraded to steward_only");
+
+    let real_a: Vec<Option<String>> = (1..=100).map(|i| Some(format!("ST-{i:03}"))).collect();
+    let real_b: Vec<Option<String>> = (1..=100).map(|i| Some(format!("ST-{i:03}"))).collect();
+    let (real_ver, real_safety, _) = verify_link_overlap(&real_a, &real_b);
+    assert!(real_ver.coincidence_passed, "check 35: real business keys pass coincidence guard");
+    assert_eq!(real_safety, "safe_treatas", "check 35: real keys approved as safe_treatas");
+
+    // Check 36: Dual-axis additivity classification (additive, semi_additive_time, non_additive)
+    let add_s = classify_dual_axis_additivity(100.0, &[60.0, 40.0], &[30.0, 70.0]);
+    assert_eq!(add_s.additivity, "additive", "check 36: additive across both axes");
+    let semi_s = classify_dual_axis_additivity(100.0, &[60.0, 40.0], &[95.0, 100.0, 98.0]);
+    assert_eq!(semi_s.additivity, "semi_additive_time", "check 36: semi-additive over time");
+    let non_s = classify_dual_axis_additivity(0.42, &[0.38, 0.46], &[0.40, 0.44]);
+    assert_eq!(non_s.additivity, "non_additive", "check 36: non-additive ratio");
+
+    // Check 37: --ontology overlay loader indexes synonyms into FTS5 (< 2 ms), boosts certified models,
+    // and enforces non_additive safety overrides on both raw DAX and explain
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let ont_dir = std::path::PathBuf::from(home).join(".cache/fabric-semantic-router-tests");
+    std::fs::create_dir_all(&ont_dir).unwrap();
+    let ont_file = ont_dir.join("overlay.v1.json");
+    let mut overlay = cert_ont.clone();
+    // Mark Operations_SM as certified and Finance_SM as working so certified sorts first!
+    for m in &mut overlay.models {
+        if m.name == "Operations_SM" {
+            m.status = "certified".into();
+        } else if m.name == "Finance_SM" {
+            m.status = "working".into();
+        }
+    }
+    // Override Total Annual Cost as non_additive in a second overlay test or add a safety override
+    std::fs::write(&ont_file, serde_json::to_string_pretty(&overlay).unwrap()).unwrap();
+    let eng_ov = RouterEngine::new(
+        FabricClient::with_bases(
+            http.clone(),
+            AuthProvider::with_static_token(http.clone(), "tok-user-a", "alice@contoso.com"),
+            &format!("{base}/v1"),
+            &format!("{base}/v1.0/myorg"),
+        ),
+        Arc::new(LocalCache::open_memory().unwrap()),
+        None,
+    )
+    .with_ontology_path(Some(ont_file.clone()));
+    let disc_ov = eng_ov.discover(Some("opex"), None, false).await.unwrap();
+    assert_eq!(disc_ov["ontology_loaded"], true, "check 37: overlay loaded");
+    assert_eq!(
+        disc_ov["models"][0]["model"], "Operations_SM",
+        "check 37: certified Operations_SM ranked above working Finance_SM"
+    );
+    assert!(
+        !disc_ov["ontology_matches"].as_array().unwrap().is_empty(),
+        "check 37: overlay synonym 'opex' indexed into FTS5"
+    );
+
+    // Verify overlay non_additive override blocks SUM() in DAX and refuses explain driver shares
+    let mut strict_ov = overlay.clone();
+    strict_ov
+        .metrics
+        .iter_mut()
+        .find(|m| m.name == "Total Annual Cost")
+        .unwrap()
+        .safety
+        .additivity = "non_additive".into();
+    let strict_file = ont_dir.join("strict_overlay.v1.json");
+    std::fs::write(&strict_file, serde_json::to_string_pretty(&strict_ov).unwrap()).unwrap();
+    let eng_strict = RouterEngine::new(
+        FabricClient::with_bases(
+            http.clone(),
+            AuthProvider::with_static_token(http.clone(), "tok-user-a", "alice@contoso.com"),
+            &format!("{base}/v1"),
+            &format!("{base}/v1.0/myorg"),
+        ),
+        Arc::new(LocalCache::open_memory().unwrap()),
+        None,
+    )
+    .with_ontology_path(Some(strict_file.clone()));
+    let blocked_ov = eng_strict
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            dax: Some("EVALUATE ROW(\"bad\", SUM([Total Annual Cost]))".into()),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(blocked_ov["blocked"], true, "check 37: overlay non_additive blocks SUM([measure])");
+    let exp_ov_refused = eng_strict
+        .explain("Finance_SM", "Total Annual Cost", vec![], vec![], None, 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        exp_ov_refused["contributors"]["skipped"], true,
+        "check 37: overlay non_additive refuses explain breakdown"
+    );
+
+    // Checks 38-40: 3 read-only MCP ontology tools (ontology_search, ontology_resolve, ontology_lineage)
+    let mcp_search = handle_rpc(
+        &eng_ov,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 38,
+            "method": "tools/call",
+            "params": { "name": "ontology_search", "arguments": { "query": "opex", "kind": "metric" } }
+        }),
+    )
+    .await
+    .unwrap();
+    let search_body: Value =
+        serde_json::from_str(mcp_search["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        search_body["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["name"] == "Total Annual Cost"),
+        "check 38: MCP ontology_search resolves synonym 'opex' via FTS5"
+    );
+    let ont_search_ms = search_body["elapsed_ms"].as_f64().unwrap_or(99.0);
+    assert!(ont_search_ms < 10.0, "check 38: ontology_search fast ({ont_search_ms} ms)");
+
+    let mcp_resolve_cert = handle_rpc(
+        &eng_ov,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 39,
+            "method": "tools/call",
+            "params": { "name": "ontology_resolve", "arguments": { "term": "opex" } }
+        }),
+    )
+    .await
+    .unwrap();
+    let res_cert: Value =
+        serde_json::from_str(mcp_resolve_cert["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(res_cert["resolved"]["name"], "Total Annual Cost", "check 39: certified synonym resolved");
+    assert_eq!(res_cert["ambiguous"], false, "check 39: certified metric unambiguous");
+
+    let mcp_resolve_conf = handle_rpc(
+        &eng_ov,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 390,
+            "method": "tools/call",
+            "params": { "name": "ontology_resolve", "arguments": { "term": "Net Revenue" } }
+        }),
+    )
+    .await
+    .unwrap();
+    let res_conf: Value =
+        serde_json::from_str(mcp_resolve_conf["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(res_conf["ambiguous"], true, "check 39: conflicted Net Revenue flagged ambiguous=true");
+
+    let mcp_lineage = handle_rpc(
+        &eng_ov,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "tools/call",
+            "params": { "name": "ontology_lineage", "arguments": { "id_or_name": "Total Annual Cost" } }
+        }),
+    )
+    .await
+    .unwrap();
+    let lin_body: Value =
+        serde_json::from_str(mcp_lineage["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(lin_body["found"], true, "check 40: MCP ontology_lineage found metric");
+    assert_eq!(lin_body["object"]["state"], "certified", "check 40: lineage includes provenance/state");
+    assert!(!lin_body["relatedLinks"].as_array().unwrap().is_empty(), "check 40: lineage returns related links");
+
+    // Check 41: Stateless Apache Ossie YAML export (zero raw data rows)
+    let ossie_yaml = export_ossie_yaml(&overlay);
+    assert!(ossie_yaml.contains("semantic_models:"), "check 41: ossie semantic_models");
+    assert!(ossie_yaml.contains("entities:"), "check 41: ossie entities");
+    assert!(ossie_yaml.contains("metrics:"), "check 41: ossie metrics");
+    assert!(ossie_yaml.contains("relationships:"), "check 41: ossie relationships");
+    assert!(!ossie_yaml.contains("1250000"), "check 41: zero raw data rows in ossie export");
+
+    // Check 42: Optional --http JSON sidecar answers /health + /v1/ontology/* + /v1/discover live
+    let sidecar_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sidecar_addr = sidecar_listener.local_addr().unwrap();
+    let sidecar_app = build_router(eng_ov.clone());
+    tokio::spawn(async move {
+        axum::serve(sidecar_listener, sidecar_app).await.unwrap();
+    });
+    let sidecar_base = format!("http://{sidecar_addr}");
+    let h_resp: Value = http
+        .get(format!("{sidecar_base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(h_resp["ok"], true, "check 42: HTTP sidecar /health ok");
+    let s_resp: Value = http
+        .post(format!("{sidecar_base}/v1/ontology/resolve"))
+        .json(&json!({ "term": "opex" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s_resp["resolved"]["name"], "Total Annual Cost", "check 42: HTTP /v1/ontology/resolve ok");
+    let d_resp: Value = http
+        .post(format!("{sidecar_base}/v1/discover"))
+        .json(&json!({ "query": "cost" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d_resp["ontology_loaded"], true, "check 42: HTTP /v1/discover ok");
+
+    // Clean up test temp files
+    let _ = std::fs::remove_file(&ont_file);
+    let _ = std::fs::remove_file(&strict_file);
+
     // Emit concise benchmark metrics line for eval.sh
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 32,
-            "suite_total": 32,
+            "suite_passed": 42,
+            "suite_total": 42,
             "discover_p50_ms": discover_ms,
+            "ontology_search_ms": ont_search_ms,
             "cache_hit_ms": warm_q["elapsed_ms"],
             "batch_speedup_x": (speedup * 100.0).round() / 100.0,
             "same_grain_fused_http_calls": calls_post_fuse - calls_pre_fuse,
