@@ -109,20 +109,16 @@ impl RouterEngine {
         // Fetch model lists across all matching workspaces in parallel
         let list_futs = workspaces.iter().map(|w| self.fabric.list_semantic_models(w));
         let mut model_refs = Vec::new();
-        for res in join_all(list_futs).await {
-            if let Ok(ms) = res {
-                model_refs.extend(ms);
-            }
+        for ms in join_all(list_futs).await.into_iter().flatten() {
+            model_refs.extend(ms);
         }
 
         // Fetch live INFO.VIEW.* schemas in parallel across all discovered models
         let schema_futs = model_refs.iter().map(|m| self.fabric.fetch_model_schema(m));
         let mut schemas = Vec::new();
-        for res in join_all(schema_futs).await {
-            if let Ok(schema) = res {
-                let _ = self.cache.upsert_model(&user_hash, &schema);
-                schemas.push(schema);
-            }
+        for schema in join_all(schema_futs).await.into_iter().flatten() {
+            let _ = self.cache.upsert_model(&user_hash, &schema);
+            schemas.push(schema);
         }
         schemas.sort_by(|a, b| (&a.workspace_name, &a.model_name).cmp(&(&b.workspace_name, &b.model_name)));
         Ok(schemas)
@@ -423,7 +419,7 @@ impl RouterEngine {
 
         let (single_out, fused_out) = tokio::join!(join_all(single_futs), join_all(fused_futs));
         let mut results = vec![Value::Null; n];
-        for batch in single_out.into_iter().chain(fused_out.into_iter()) {
+        for batch in single_out.into_iter().chain(fused_out) {
             for (idx, val) in batch {
                 results[idx] = val;
             }
@@ -721,7 +717,7 @@ impl RouterEngine {
         // 2. If blank/null, run plain-English why-is-this-blank checklist
         if cell_val.is_null() {
             let filter_cols: Vec<String> = filters.iter().map(|f| f.column.clone()).collect();
-            let reach_warnings = check_reachability(&schema, &[measure.name.clone()], &filter_cols);
+            let reach_warnings = check_reachability(&schema, std::slice::from_ref(&measure.name), &filter_cols);
             let mut checks = Vec::new();
             checks.push(json!({
                 "check": "relationship_path",
@@ -797,7 +793,7 @@ impl RouterEngine {
                 })
                 .filter_map(|c| {
                     let col = format!("{}[{}]", quote_table(&c.table), c.name);
-                    if !check_reachability(&schema, &[measure.name.clone()], &[col.clone()]).is_empty() {
+                    if !check_reachability(&schema, std::slice::from_ref(&measure.name), std::slice::from_ref(&col)).is_empty() {
                         return None;
                     }
                     // Prefer dimension tables over fact table columns
@@ -936,7 +932,7 @@ pub fn bfs_chain_ids(edges: &[(String, String)], start_id: &str, max_hops: usize
         if frontier.len() <= 16 {
             for (p, c) in edges {
                 let ps = p.as_str();
-                if frontier.iter().any(|&f| f == ps) && seen.insert(c.as_str()) {
+                if frontier.contains(&ps) && seen.insert(c.as_str()) {
                     out.insert(c.clone());
                     next.push(c.as_str());
                 }

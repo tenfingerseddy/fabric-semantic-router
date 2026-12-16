@@ -22,9 +22,11 @@ pub struct FtsHit {
     pub description: String,
 }
 
+type InflightTx = broadcast::Sender<Result<Vec<Map<String, Value>>, String>>;
+
 pub struct LocalCache {
     conn: Mutex<Connection>,
-    inflight: tokio::sync::Mutex<HashMap<String, broadcast::Sender<Result<Vec<Map<String, Value>>, String>>>>,
+    inflight: tokio::sync::Mutex<HashMap<String, InflightTx>>,
 }
 
 impl LocalCache {
