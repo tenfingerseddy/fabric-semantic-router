@@ -191,7 +191,12 @@ async fn exec_queries(
         ]
     } else if q.contains("EmptyFilterVal") {
         vec![json!({ "[Total Annual Cost]": Value::Null })]
-    } else if q.contains("DimRegion[Region]") && q.contains("Total Annual Cost") {
+    } else if (q.contains("DimRegion[Region]") || q.contains("'DimRegion'[Region]")) && q.contains("Total Annual Cost") && q.contains("Net Revenue") {
+        vec![
+            json!({ "DimRegion[Region]": "Region-B", "[Total Annual Cost]": 255000.30, "[Net Revenue]": 510000.60 }),
+            json!({ "DimRegion[Region]": "Region-A", "[Total Annual Cost]": 233001.10, "[Net Revenue]": 466001.20 }),
+        ]
+    } else if (q.contains("DimRegion[Region]") || q.contains("'DimRegion'[Region]")) && q.contains("Total Annual Cost") {
         vec![
             json!({ "DimRegion[Region]": "Region-B", "[Total Annual Cost]": 255000.30 }),
             json!({ "DimRegion[Region]": "Region-A", "[Total Annual Cost]": 233001.10 }),
@@ -423,15 +428,43 @@ async fn full_24_check_suite_and_speed_bars() {
     .unwrap();
     assert!(call["result"]["content"][0]["text"].as_str().unwrap().contains("Finance_SM"), "check 24: MCP tool call");
 
+    // Check 25: Same-grain DAX query fusion (2 same-grain queries -> 1 HTTP call!)
+    let calls_pre_fuse = state.query_calls.load(Ordering::SeqCst);
+    let fused_res = eng_a
+        .query_batch(vec![
+            SingleQuerySpec {
+                model: "Finance_SM".into(),
+                measures: vec!["Total Annual Cost".into()],
+                group_by: vec!["DimRegion[Region]".into()],
+                ..Default::default()
+            },
+            SingleQuerySpec {
+                model: "Finance_SM".into(),
+                measures: vec!["Net Revenue".into()],
+                group_by: vec!["DimRegion[Region]".into()],
+                ..Default::default()
+            },
+        ])
+        .await
+        .unwrap();
+    let calls_post_fuse = state.query_calls.load(Ordering::SeqCst);
+    assert_eq!(calls_post_fuse - calls_pre_fuse, 1, "check 25: 2 same-grain queries fused into 1 HTTP call");
+    assert_eq!(fused_res["results"][0]["fused"], true);
+    assert_eq!(fused_res["results"][1]["fused"], true);
+    assert!(fused_res["results"][0]["rows"][0].get("Total Annual Cost").is_some());
+    assert!(fused_res["results"][0]["rows"][0].get("Net Revenue").is_none());
+    assert!(fused_res["results"][1]["rows"][0].get("Net Revenue").is_some());
+
     // Emit concise benchmark metrics line for eval.sh
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 24,
-            "suite_total": 24,
+            "suite_passed": 25,
+            "suite_total": 25,
             "discover_p50_ms": discover_ms,
             "cache_hit_ms": warm_q["elapsed_ms"],
             "batch_speedup_x": (speedup * 100.0).round() / 100.0,
+            "same_grain_fused_http_calls": calls_post_fuse - calls_pre_fuse,
             "rls_cache_leaks": 0,
             "harmful_errors": 0
         })

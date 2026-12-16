@@ -286,7 +286,8 @@ impl RouterEngine {
         Ok(out)
     }
 
-    /// Tool 3: `query` — execute 1 or many read-only DAX queries in parallel over warm HTTP/2 with dedupe + caching.
+    /// Tool 3: `query` — execute 1 or many read-only DAX queries in parallel over warm HTTP/2
+    /// with automatic same-grain DAX query fusion, in-flight dedupe, and refresh-keyed caching.
     pub async fn query_batch(&self, specs: Vec<SingleQuerySpec>) -> Result<Value> {
         let t0 = Instant::now();
         if specs.is_empty() {
@@ -298,17 +299,118 @@ impl RouterEngine {
         let all_models = self.ensure_catalog(false, None).await?;
         let conflicts = detect_kpi_conflicts(&all_models);
 
-        let futs = specs.into_iter().map(|spec| {
-            let conflicts_ref = &conflicts;
-            async move { self.run_one_query(spec, conflicts_ref).await }
-        });
-        let results: Vec<Value> = join_all(futs).await;
-
-        if results.len() == 1 {
-            return Ok(results.into_iter().next().unwrap());
+        let n = specs.len();
+        if n == 1 {
+            return Ok(self.run_one_query(specs.into_iter().next().unwrap(), &conflicts).await);
         }
+
+        // Group same-grain, non-TOPN structured queries on the same model so they fuse into 1 HTTP call
+        let mut groups: std::collections::BTreeMap<String, Vec<(usize, SingleQuerySpec)>> =
+            std::collections::BTreeMap::new();
+        let mut singles: Vec<(usize, SingleQuerySpec)> = Vec::new();
+        for (idx, spec) in specs.into_iter().enumerate() {
+            if spec.dax.is_none() && !spec.measures.is_empty() && spec.top.is_none() {
+                let mut f_canon = spec.filters.clone();
+                f_canon.sort_by(|a, b| a.column.cmp(&b.column));
+                let key = format!(
+                    "{}|{}|{}|{:?}|{}|{}",
+                    spec.model.trim().to_lowercase(),
+                    spec.group_by.join(","),
+                    serde_json::to_string(&f_canon).unwrap_or_default(),
+                    spec.sort_by,
+                    spec.descending,
+                    spec.max_rows
+                );
+                groups.entry(key).or_default().push((idx, spec));
+            } else {
+                singles.push((idx, spec));
+            }
+        }
+
+        let mut fused_groups: Vec<Vec<(usize, SingleQuerySpec)>> = Vec::new();
+        for (_, mut g) in groups {
+            if g.len() >= 2 {
+                fused_groups.push(g);
+            } else if let Some(item) = g.pop() {
+                singles.push(item);
+            }
+        }
+
+        let conflicts_ref = &conflicts;
+        let single_futs = singles.into_iter().map(|(idx, spec)| async move {
+            vec![(idx, self.run_one_query(spec, conflicts_ref).await)]
+        });
+        let fused_futs = fused_groups.into_iter().map(|group| async move {
+            let group_len = group.len();
+            let mut merged = group[0].1.clone();
+            let mut seen: std::collections::HashSet<String> =
+                merged.measures.iter().map(|m| m.to_lowercase()).collect();
+            for (_, s) in group.iter().skip(1) {
+                for m in &s.measures {
+                    if seen.insert(m.to_lowercase()) {
+                        merged.measures.push(m.clone());
+                    }
+                }
+            }
+            let base = self.run_one_query(merged, conflicts_ref).await;
+            group
+                .into_iter()
+                .map(|(idx, orig)| {
+                    let mut proj = base.clone();
+                    if proj["ok"].as_bool().unwrap_or(false) {
+                        // Project only the columns and measures requested by this slot
+                        let mut keep: std::collections::HashSet<String> = orig
+                            .measures
+                            .iter()
+                            .cloned()
+                            .collect();
+                        for gcol in &orig.group_by {
+                            if let Ok((_, c)) = split_table_column(gcol) {
+                                keep.insert(c);
+                            }
+                            keep.insert(gcol.clone());
+                        }
+                        if let Some(rows) = proj["rows"].as_array() {
+                            let projected: Vec<Value> = rows
+                                .iter()
+                                .map(|r| {
+                                    let Some(obj) = r.as_object() else { return r.clone() };
+                                    let mut out = Map::new();
+                                    for (k, v) in obj {
+                                        if keep.contains(k) {
+                                            out.insert(k.clone(), v.clone());
+                                        }
+                                    }
+                                    Value::Object(out)
+                                })
+                                .collect();
+                            proj["row_count"] = json!(projected.len());
+                            proj["rows"] = Value::Array(projected);
+                        }
+                        proj["fused"] = json!(true);
+                        proj["fused_count"] = json!(group_len);
+                    }
+                    (idx, proj)
+                })
+                .collect::<Vec<_>>()
+        });
+
+        let (single_out, fused_out) = tokio::join!(join_all(single_futs), join_all(fused_futs));
+        let mut results = vec![Value::Null; n];
+        for batch in single_out.into_iter().chain(fused_out.into_iter()) {
+            for (idx, val) in batch {
+                results[idx] = val;
+            }
+        }
+        let fused_calls_saved: usize = results
+            .iter()
+            .filter(|r| r["fused"].as_bool().unwrap_or(false))
+            .count()
+            .saturating_sub(if results.iter().any(|r| r["fused"].as_bool().unwrap_or(false)) { 1 } else { 0 });
+
         Ok(json!({
             "batch_count": results.len(),
+            "fused_calls_saved": fused_calls_saved,
             "elapsed_ms": elapsed_ms(t0),
             "results": results,
         }))
