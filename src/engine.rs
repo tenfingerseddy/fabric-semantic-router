@@ -1,0 +1,687 @@
+//! Core 4-tool live business-user engine: `discover`, `peek`, `query`, `explain`.
+
+use crate::auth::sha256_hex;
+use crate::cache::LocalCache;
+use crate::dax::{
+    build_structured_dax, check_reachability, detect_kpi_conflicts, discover_parent_chains,
+    discover_shared_keys, quote_table, split_table_column, validate_readonly_dax, FilterSpec,
+};
+use crate::fabric::{FabricClient, ModelSchema};
+use anyhow::{anyhow, bail, Result};
+use futures::future::join_all;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SingleQuerySpec {
+    pub model: String,
+    #[serde(default)]
+    pub dax: Option<String>,
+    #[serde(default)]
+    pub measures: Vec<String>,
+    #[serde(default)]
+    pub group_by: Vec<String>,
+    #[serde(default)]
+    pub filters: Vec<FilterSpec>,
+    #[serde(default)]
+    pub top: Option<usize>,
+    #[serde(default)]
+    pub sort_by: Option<String>,
+    #[serde(default = "default_true")]
+    pub descending: bool,
+    #[serde(default = "default_max_rows")]
+    pub max_rows: usize,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_max_rows() -> usize {
+    500
+}
+
+#[derive(Clone)]
+pub struct RouterEngine {
+    fabric: FabricClient,
+    cache: Arc<LocalCache>,
+    workspace_filter: Option<String>,
+}
+
+impl RouterEngine {
+    pub fn new(
+        fabric: FabricClient,
+        cache: Arc<LocalCache>,
+        workspace_filter: Option<String>,
+    ) -> Self {
+        Self {
+            fabric,
+            cache,
+            workspace_filter,
+        }
+    }
+
+    pub async fn ensure_catalog(&self, force_refresh: bool, ws_override: Option<&str>) -> Result<Vec<ModelSchema>> {
+        let user_hash = self.fabric.auth().user_hash().await?;
+        if !force_refresh {
+            let cached = self.cache.load_models(&user_hash)?;
+            if !cached.is_empty() {
+                return Ok(filter_by_ws(cached, ws_override.or(self.workspace_filter.as_deref())));
+            }
+        }
+
+        let all_ws = self.fabric.list_workspaces().await?;
+        let ws_filter = ws_override.or(self.workspace_filter.as_deref());
+        let workspaces: Vec<_> = all_ws
+            .into_iter()
+            .filter(|w| match ws_filter {
+                Some(f) if !f.trim().is_empty() => {
+                    w.id.eq_ignore_ascii_case(f)
+                        || w.display_name.to_lowercase().contains(&f.to_lowercase())
+                }
+                _ => true,
+            })
+            .collect();
+
+        // Fetch model lists across all matching workspaces in parallel
+        let list_futs = workspaces.iter().map(|w| self.fabric.list_semantic_models(w));
+        let mut model_refs = Vec::new();
+        for res in join_all(list_futs).await {
+            if let Ok(ms) = res {
+                model_refs.extend(ms);
+            }
+        }
+
+        // Fetch live INFO.VIEW.* schemas in parallel across all discovered models
+        let schema_futs = model_refs.iter().map(|m| self.fabric.fetch_model_schema(m));
+        let mut schemas = Vec::new();
+        for res in join_all(schema_futs).await {
+            if let Ok(schema) = res {
+                let _ = self.cache.upsert_model(&user_hash, &schema);
+                schemas.push(schema);
+            }
+        }
+        schemas.sort_by(|a, b| (&a.workspace_name, &a.model_name).cmp(&(&b.workspace_name, &b.model_name)));
+        Ok(schemas)
+    }
+
+    async fn resolve_model(&self, model_name: &str) -> Result<ModelSchema> {
+        let models = self.ensure_catalog(false, None).await?;
+        let needle = model_name.trim().to_lowercase();
+        if let Some(m) = models
+            .iter()
+            .find(|m| m.model_name.to_lowercase() == needle || m.model_id.to_lowercase() == needle)
+        {
+            return Ok(m.clone());
+        }
+        if let Some(m) = models
+            .iter()
+            .find(|m| m.model_name.to_lowercase().contains(&needle))
+        {
+            return Ok(m.clone());
+        }
+        let avail: Vec<_> = models.iter().map(|m| m.model_name.as_str()).collect();
+        bail!("Model '{model_name}' not found. Available live models: {}", avail.join(", "))
+    }
+
+    /// Tool 1: `discover` — < 2 ms local FTS5 search across all live workspaces, auto-links, and KPI conflict radar.
+    pub async fn discover(
+        &self,
+        query: Option<&str>,
+        workspace: Option<&str>,
+        refresh: bool,
+    ) -> Result<Value> {
+        let t0 = Instant::now();
+        let user_hash = self.fabric.auth().user_hash().await?;
+        let models = self.ensure_catalog(refresh, workspace).await?;
+        let shared_keys = discover_shared_keys(&models);
+        let parent_chains = discover_parent_chains(&models);
+        let kpi_conflicts = detect_kpi_conflicts(&models);
+
+        let hits = if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
+            self.cache.search_fts(&user_hash, q, 25)?
+        } else {
+            Vec::new()
+        };
+
+        let compact_models: Vec<Value> = models
+            .iter()
+            .map(|m| {
+                let visible_tables: Vec<&str> = m
+                    .tables
+                    .iter()
+                    .filter(|t| !t.is_hidden)
+                    .map(|t| t.name.as_str())
+                    .collect();
+                let visible_measures: Vec<Value> = m
+                    .measures
+                    .iter()
+                    .filter(|x| !x.is_hidden)
+                    .map(|x| {
+                        json!({
+                            "name": x.name,
+                            "table": x.table,
+                            "additive": x.additive,
+                            "description": x.description,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "model": m.model_name,
+                    "workspace": m.workspace_name,
+                    "refresh_gen": m.refresh_gen,
+                    "tables": visible_tables,
+                    "measure_count": visible_measures.len(),
+                    "measures": visible_measures,
+                    "relationship_count": m.relationships.len(),
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "model_count": compact_models.len(),
+            "models": compact_models,
+            "matches": hits,
+            "auto_shared_keys": shared_keys,
+            "auto_parent_chains": parent_chains,
+            "kpi_conflicts": kpi_conflicts,
+            "elapsed_ms": elapsed_ms(t0),
+        }))
+    }
+
+    /// Tool 2: `peek` — inspect real live column values, min/max, distinct count (user/refresh cached).
+    pub async fn peek(
+        &self,
+        model_name: &str,
+        table: &str,
+        column: &str,
+        search: Option<&str>,
+        limit: usize,
+    ) -> Result<Value> {
+        let t0 = Instant::now();
+        let user_hash = self.fabric.auth().user_hash().await?;
+        let schema = self.resolve_model(model_name).await?;
+        let cap = limit.clamp(1, 200);
+
+        // Serve from user/refresh-scoped dimension cache when no narrow search override misses
+        if let Some(mut cached) = self.cache.get_dim_profile(
+            &user_hash,
+            &schema.model_id,
+            &schema.refresh_gen,
+            table,
+            column,
+        ) {
+            if let Some(needle) = search.filter(|s| !s.trim().is_empty()) {
+                let nl = needle.to_lowercase();
+                if let Some(vals) = cached["values"].as_array() {
+                    let filtered: Vec<Value> = vals
+                        .iter()
+                        .filter(|v| v.to_string().to_lowercase().contains(&nl))
+                        .take(cap)
+                        .cloned()
+                        .collect();
+                    cached["values"] = Value::Array(filtered);
+                }
+            }
+            cached["cached"] = json!(true);
+            cached["elapsed_ms"] = json!(elapsed_ms(t0));
+            return Ok(cached);
+        }
+
+        let qt = quote_table(table);
+        let dax = format!(
+            "EVALUATE TOPN({cap}, SUMMARIZE({qt}, {qt}[{column}]), {qt}[{column}], ASC)"
+        );
+        let rows = self
+            .fabric
+            .execute_dax(&schema.workspace_id, &schema.model_id, &dax)
+            .await?;
+
+        let mut values: Vec<Value> = Vec::with_capacity(rows.len());
+        let mut null_count = 0usize;
+        for r in &rows {
+            let v = r.values().next().cloned().unwrap_or(Value::Null);
+            if v.is_null() {
+                null_count += 1;
+            } else {
+                values.push(v);
+            }
+        }
+
+        let profile = json!({
+            "model": schema.model_name,
+            "table": table,
+            "column": column,
+            "distinct_sample_count": values.len(),
+            "has_nulls": null_count > 0,
+            "min": values.first().cloned().unwrap_or(Value::Null),
+            "max": values.last().cloned().unwrap_or(Value::Null),
+            "values": values,
+            "cached": false,
+            "elapsed_ms": elapsed_ms(t0),
+        });
+
+        let _ = self.cache.put_dim_profile(
+            &user_hash,
+            &schema.model_id,
+            &schema.refresh_gen,
+            table,
+            column,
+            &profile,
+        );
+
+        let mut out = profile;
+        if let Some(needle) = search.filter(|s| !s.trim().is_empty()) {
+            let nl = needle.to_lowercase();
+            if let Some(vals) = out["values"].as_array() {
+                let filtered: Vec<Value> = vals
+                    .iter()
+                    .filter(|v| v.to_string().to_lowercase().contains(&nl))
+                    .cloned()
+                    .collect();
+                out["values"] = Value::Array(filtered);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Tool 3: `query` — execute 1 or many read-only DAX queries in parallel over warm HTTP/2 with dedupe + caching.
+    pub async fn query_batch(&self, specs: Vec<SingleQuerySpec>) -> Result<Value> {
+        let t0 = Instant::now();
+        if specs.is_empty() {
+            bail!("At least one query specification is required.");
+        }
+        if specs.len() > 12 {
+            bail!("Batch size capped at 12 concurrent queries per call.");
+        }
+        let all_models = self.ensure_catalog(false, None).await?;
+        let conflicts = detect_kpi_conflicts(&all_models);
+
+        let futs = specs.into_iter().map(|spec| {
+            let conflicts_ref = &conflicts;
+            async move { self.run_one_query(spec, conflicts_ref).await }
+        });
+        let results: Vec<Value> = join_all(futs).await;
+
+        if results.len() == 1 {
+            return Ok(results.into_iter().next().unwrap());
+        }
+        Ok(json!({
+            "batch_count": results.len(),
+            "elapsed_ms": elapsed_ms(t0),
+            "results": results,
+        }))
+    }
+
+    async fn run_one_query(
+        &self,
+        spec: SingleQuerySpec,
+        conflicts: &[crate::dax::KpiConflict],
+    ) -> Value {
+        let t0 = Instant::now();
+        let schema = match self.resolve_model(&spec.model).await {
+            Ok(s) => s,
+            Err(e) => return json!({ "ok": false, "model": spec.model, "error": e.to_string() }),
+        };
+        let user_hash = match self.fabric.auth().user_hash().await {
+            Ok(h) => h,
+            Err(e) => return json!({ "ok": false, "model": schema.model_name, "error": e.to_string() }),
+        };
+
+        let mut warnings = Vec::new();
+        let (dax, statement) = if let Some(raw_dax) = spec.dax.as_deref() {
+            if let Err(e) = validate_readonly_dax(raw_dax, &schema) {
+                return json!({
+                    "ok": false,
+                    "blocked": true,
+                    "model": schema.model_name,
+                    "error": e.to_string(),
+                    "elapsed_ms": elapsed_ms(t0),
+                });
+            }
+            (raw_dax.trim().to_string(), format!("Executed read-only DAX against {}.", schema.model_name))
+        } else {
+            // Check active relationship reachability BEFORE hitting Fabric
+            let mut cols: Vec<String> = spec.group_by.clone();
+            cols.extend(spec.filters.iter().map(|f| f.column.clone()));
+            warnings.extend(check_reachability(&schema, &spec.measures, &cols));
+
+            // Flag cross-model KPI conflicts so agents never guess silently
+            for mname in &spec.measures {
+                if let Some(c) = conflicts
+                    .iter()
+                    .find(|c| c.measure_name.eq_ignore_ascii_case(mname))
+                {
+                    let others: Vec<_> = c
+                        .definitions
+                        .iter()
+                        .filter(|d| !d.model.eq_ignore_ascii_case(&schema.model_name))
+                        .map(|d| format!("{} ({})", d.model, d.expression))
+                        .collect();
+                    if !others.is_empty() {
+                        warnings.push(format!(
+                            "KPI conflict: '{}' is also defined differently in {}.",
+                            mname,
+                            others.join("; ")
+                        ));
+                    }
+                }
+            }
+
+            match build_structured_dax(
+                &spec.measures,
+                &spec.group_by,
+                &spec.filters,
+                spec.top,
+                spec.sort_by.as_deref(),
+                spec.descending,
+                spec.max_rows,
+            ) {
+                Ok(pair) => pair,
+                Err(e) => return json!({ "ok": false, "model": schema.model_name, "error": e.to_string() }),
+            }
+        };
+
+        let norm_dax = dax.split_whitespace().collect::<Vec<_>>().join(" ");
+        let dax_hash = sha256_hex(&norm_dax);
+
+        // 1. Check user+model+refresh-scoped cache (< 1 ms hit!)
+        if let Some(rows) =
+            self.cache
+                .get_query_rows(&user_hash, &schema.model_id, &schema.refresh_gen, &dax_hash)
+        {
+            return json!({
+                "ok": true,
+                "blocked": false,
+                "model": schema.model_name,
+                "workspace": schema.workspace_name,
+                "statement": statement,
+                "dax": dax,
+                "cached": true,
+                "deduped": false,
+                "row_count": rows.len(),
+                "rows": rows,
+                "warnings": warnings,
+                "elapsed_ms": elapsed_ms(t0),
+            });
+        }
+
+        // 2. Live execution with in-flight deduplication
+        let inflight_key = format!("{}:{}:{}:{}", user_hash, schema.model_id, schema.refresh_gen, dax_hash);
+        let fabric = self.fabric.clone();
+        let ws_id = schema.workspace_id.clone();
+        let model_id = schema.model_id.clone();
+        let dax_run = dax.clone();
+
+        let (rows, deduped) = match self
+            .cache
+            .run_deduped(inflight_key, move || async move {
+                fabric.execute_dax(&ws_id, &model_id, &dax_run).await
+            })
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return json!({
+                    "ok": false,
+                    "model": schema.model_name,
+                    "dax": dax,
+                    "error": e.to_string(),
+                    "warnings": warnings,
+                    "elapsed_ms": elapsed_ms(t0),
+                })
+            }
+        };
+
+        let capped: Vec<Map<String, Value>> = rows.into_iter().take(spec.max_rows.clamp(1, 10_000)).collect();
+        let _ = self.cache.put_query_rows(
+            &user_hash,
+            &schema.model_id,
+            &schema.refresh_gen,
+            &dax_hash,
+            &capped,
+        );
+
+        json!({
+            "ok": true,
+            "blocked": false,
+            "model": schema.model_name,
+            "workspace": schema.workspace_name,
+            "statement": statement,
+            "dax": dax,
+            "cached": false,
+            "deduped": deduped,
+            "row_count": capped.len(),
+            "rows": capped,
+            "warnings": warnings,
+            "elapsed_ms": elapsed_ms(t0),
+        })
+    }
+
+    /// Tool 4: `explain` — single-shot parallel top-drivers breakdown + non-additive guard + why-is-this-blank diagnosis.
+    pub async fn explain(
+        &self,
+        model_name: &str,
+        measure_name: &str,
+        filters: Vec<FilterSpec>,
+        decompose_by: Option<&str>,
+        top_k: usize,
+    ) -> Result<Value> {
+        let t0 = Instant::now();
+        let schema = self.resolve_model(model_name).await?;
+        let measure = schema
+            .measures
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(measure_name))
+            .ok_or_else(|| anyhow!("Measure '{measure_name}' not found in '{}'", schema.model_name))?
+            .clone();
+
+        // 1. Re-derive the cell value under filters
+        let cell_spec = SingleQuerySpec {
+            model: schema.model_name.clone(),
+            measures: vec![measure.name.clone()],
+            filters: filters.clone(),
+            ..Default::default()
+        };
+        let cell_res = self.run_one_query(cell_spec, &[]).await;
+        let cell_val = cell_res["rows"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|r| r.as_object())
+            .and_then(|o| o.values().next())
+            .cloned()
+            .unwrap_or(Value::Null);
+
+        // 2. If blank/null, run plain-English why-is-this-blank checklist
+        if cell_val.is_null() {
+            let filter_cols: Vec<String> = filters.iter().map(|f| f.column.clone()).collect();
+            let reach_warnings = check_reachability(&schema, &[measure.name.clone()], &filter_cols);
+            let mut checks = Vec::new();
+            checks.push(json!({
+                "check": "relationship_path",
+                "status": if reach_warnings.is_empty() { "ok" } else { "likely_cause" },
+                "finding": if reach_warnings.is_empty() {
+                    "All filter tables have active relationship paths to this measure.".to_string()
+                } else {
+                    reach_warnings.join(" ")
+                }
+            }));
+            checks.push(json!({
+                "check": "filters_remove_all_rows",
+                "status": if filters.is_empty() { "ok" } else { "maybe" },
+                "finding": if filters.is_empty() {
+                    "No explicit filters were applied; the underlying table may be empty or filtered by RLS.".to_string()
+                } else {
+                    format!("{} filter(s) were applied; check exact spellings with `peek`.", filters.len())
+                }
+            }));
+            checks.push(json!({
+                "check": "rls_advisory",
+                "status": "info",
+                "finding": "Query ran live under your Microsoft Entra identity, so Row-Level Security filters apply automatically."
+            }));
+            return Ok(json!({
+                "model": schema.model_name,
+                "measure": measure.name,
+                "expression": measure.expression,
+                "additive": measure.additive,
+                "value": Value::Null,
+                "blank_diagnosis": checks,
+                "elapsed_ms": elapsed_ms(t0),
+            }));
+        }
+
+        // 3. Refuse misleading sum-of-parts breakdown on non-additive ratios/distinct counts!
+        if !measure.additive {
+            return Ok(json!({
+                "model": schema.model_name,
+                "measure": measure.name,
+                "expression": measure.expression,
+                "additive": false,
+                "value": cell_val,
+                "contributors": {
+                    "skipped": true,
+                    "reason": format!(
+                        "'{}' is non-additive (auto-detected from DAX: {}). Parts do not sum to the total, so driver shares are refused to prevent misleading numbers.",
+                        measure.name, measure.expression
+                    )
+                },
+                "elapsed_ms": elapsed_ms(t0),
+            }));
+        }
+
+        // 4. Single-shot parallel top-driver fan-out across candidate dimensions!
+        let k = top_k.clamp(1, 25);
+        let candidates: Vec<String> = if let Some(col) = decompose_by {
+            vec![col.to_string()]
+        } else {
+            let mut ranked: Vec<(u8, String)> = schema
+                .columns
+                .iter()
+                .filter(|c| {
+                    let dl = c.data_type.to_lowercase();
+                    let nl = c.name.to_lowercase();
+                    !c.is_hidden
+                        && !c.is_key
+                        && (dl == "string" || dl == "text")
+                        && !nl.ends_with("id")
+                        && !nl.ends_with("key")
+                        && !nl.ends_with("code")
+                        && !nl.ends_with("number")
+                })
+                .filter_map(|c| {
+                    let col = format!("{}[{}]", quote_table(&c.table), c.name);
+                    if !check_reachability(&schema, &[measure.name.clone()], &[col.clone()]).is_empty() {
+                        return None;
+                    }
+                    // Prefer dimension tables over fact table columns
+                    let prio = if !c.table.eq_ignore_ascii_case(&measure.table) { 0 } else { 1 };
+                    Some((prio, col))
+                })
+                .collect();
+            ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            let mut cols: Vec<String> = ranked.into_iter().map(|(_, c)| c).take(4).collect();
+            if cols.is_empty() {
+                if let Some(c) = schema.columns.iter().find(|c| !c.is_hidden) {
+                    cols.push(format!("{}[{}]", quote_table(&c.table), c.name));
+                }
+            }
+            cols
+        };
+
+        let total_num = cell_val.as_f64().unwrap_or(0.0);
+        let fan_futs = candidates.iter().map(|dim| {
+            let spec = SingleQuerySpec {
+                model: schema.model_name.clone(),
+                measures: vec![measure.name.clone()],
+                group_by: vec![dim.clone()],
+                filters: filters.clone(),
+                top: Some(k),
+                sort_by: Some(measure.name.clone()),
+                descending: true,
+                max_rows: k,
+                dax: None,
+            };
+            async move { (dim.clone(), self.run_one_query(spec, &[]).await) }
+        });
+        let fan_results = join_all(fan_futs).await;
+
+        let mut best_dim = String::new();
+        let mut best_score = -1.0f64;
+        let mut best_rows: Vec<Value> = Vec::new();
+        let mut alternatives: Vec<String> = Vec::new();
+
+        for (dim, res) in fan_results {
+            if !res["ok"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            let Some(rows) = res["rows"].as_array() else {
+                continue;
+            };
+            if rows.is_empty() {
+                continue;
+            }
+            let mut formatted = Vec::new();
+            let mut covered = 0.0f64;
+            let (_, col_only) = split_table_column(&dim).unwrap_or_else(|_| (String::new(), dim.clone()));
+            for r in rows {
+                let member = r.get(&col_only).cloned().unwrap_or(Value::Null);
+                let val_v = r.get(&measure.name).cloned().unwrap_or(Value::Null);
+                let num = val_v.as_f64().unwrap_or(0.0);
+                let share = if total_num.abs() > 1e-9 {
+                    (num / total_num * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                covered += num.abs();
+                formatted.push(json!({ "member": member, "value": val_v, "share_pct": share }));
+            }
+            // Score: concentration in top-K with bonus for concise dimensions
+            let coverage = if total_num.abs() > 1e-9 {
+                (covered / total_num.abs()).min(1.0)
+            } else {
+                0.0
+            };
+            let score = coverage + if rows.len() >= 2 && rows.len() <= 10 { 0.2 } else { 0.0 };
+            alternatives.push(dim.clone());
+            if score > best_score {
+                best_score = score;
+                best_dim = dim;
+                best_rows = formatted;
+            }
+        }
+        alternatives.retain(|d| d != &best_dim);
+
+        Ok(json!({
+            "model": schema.model_name,
+            "measure": measure.name,
+            "expression": measure.expression,
+            "additive": true,
+            "value": cell_val,
+            "contributors": {
+                "dimension": best_dim,
+                "rows": best_rows,
+                "alternatives": alternatives,
+            },
+            "elapsed_ms": elapsed_ms(t0),
+        }))
+    }
+}
+
+fn filter_by_ws(models: Vec<ModelSchema>, ws_filter: Option<&str>) -> Vec<ModelSchema> {
+    match ws_filter.filter(|s| !s.trim().is_empty()) {
+        Some(f) => {
+            let fl = f.to_lowercase();
+            models
+                .into_iter()
+                .filter(|m| m.workspace_id.to_lowercase() == fl || m.workspace_name.to_lowercase().contains(&fl))
+                .collect()
+        }
+        None => models,
+    }
+}
+
+fn elapsed_ms(t0: Instant) -> f64 {
+    (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0
+}

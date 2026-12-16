@@ -1,0 +1,362 @@
+//! Local SQLite FTS5 catalog + user/refresh-keyed result & dimension cache + in-flight deduper.
+//! Every single cache row is scoped to `(user_hash, model_id, refresh_gen)` so RLS never leaks.
+
+use crate::fabric::ModelSchema;
+use anyhow::Result;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FtsHit {
+    pub model_name: String,
+    pub workspace_name: String,
+    pub object_kind: String,
+    pub table_name: String,
+    pub object_name: String,
+    pub expression: String,
+    pub description: String,
+}
+
+pub struct LocalCache {
+    conn: Mutex<Connection>,
+    inflight: tokio::sync::Mutex<HashMap<String, broadcast::Sender<Result<Vec<Map<String, Value>>, String>>>>,
+}
+
+impl LocalCache {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    pub fn open_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             CREATE TABLE IF NOT EXISTS models_meta (
+                user_hash TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                workspace_name TEXT NOT NULL,
+                model_name TEXT NOT NULL,
+                refresh_gen TEXT NOT NULL,
+                schema_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (user_hash, model_id)
+             );
+             CREATE VIRTUAL TABLE IF NOT EXISTS catalog_fts USING fts5(
+                user_hash UNINDEXED,
+                model_id UNINDEXED,
+                model_name,
+                workspace_name,
+                object_kind,
+                table_name,
+                object_name,
+                expression,
+                description
+             );
+             CREATE TABLE IF NOT EXISTS dim_cache (
+                user_hash TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                refresh_gen TEXT NOT NULL,
+                table_name TEXT NOT NULL,
+                column_name TEXT NOT NULL,
+                profile_json TEXT NOT NULL,
+                PRIMARY KEY (user_hash, model_id, refresh_gen, table_name, column_name)
+             );
+             CREATE TABLE IF NOT EXISTS query_cache (
+                user_hash TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                refresh_gen TEXT NOT NULL,
+                dax_hash TEXT NOT NULL,
+                rows_json TEXT NOT NULL,
+                PRIMARY KEY (user_hash, model_id, refresh_gen, dax_hash)
+             );",
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            inflight: tokio::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn upsert_model(&self, user_hash: &str, schema: &ModelSchema) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = chrono::Utc::now().timestamp();
+        tx.execute(
+            "INSERT OR REPLACE INTO models_meta
+             (user_hash, model_id, workspace_id, workspace_name, model_name, refresh_gen, schema_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                user_hash,
+                schema.model_id,
+                schema.workspace_id,
+                schema.workspace_name,
+                schema.model_name,
+                schema.refresh_gen,
+                serde_json::to_string(schema)?,
+                now
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM catalog_fts WHERE user_hash = ?1 AND model_id = ?2",
+            params![user_hash, schema.model_id],
+        )?;
+        for t in &schema.tables {
+            if t.is_hidden {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO catalog_fts VALUES (?1,?2,?3,?4,'table',?5,?6,'',?7)",
+                params![
+                    user_hash,
+                    schema.model_id,
+                    schema.model_name,
+                    schema.workspace_name,
+                    t.name,
+                    t.name,
+                    t.description
+                ],
+            )?;
+        }
+        for m in &schema.measures {
+            if m.is_hidden {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO catalog_fts VALUES (?1,?2,?3,?4,'measure',?5,?6,?7,?8)",
+                params![
+                    user_hash,
+                    schema.model_id,
+                    schema.model_name,
+                    schema.workspace_name,
+                    m.table,
+                    m.name,
+                    m.expression,
+                    format!("{} {}", m.display_folder, m.description).trim()
+                ],
+            )?;
+        }
+        for c in &schema.columns {
+            if c.is_hidden {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO catalog_fts VALUES (?1,?2,?3,?4,'column',?5,?6,?7,?8)",
+                params![
+                    user_hash,
+                    schema.model_id,
+                    schema.model_name,
+                    schema.workspace_name,
+                    c.table,
+                    c.name,
+                    c.data_type,
+                    c.description
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_models(&self, user_hash: &str) -> Result<Vec<ModelSchema>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT schema_json FROM models_meta WHERE user_hash = ?1 ORDER BY workspace_name, model_name",
+        )?;
+        let rows = stmt.query_map(params![user_hash], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(m) = serde_json::from_str::<ModelSchema>(&r?) {
+                out.push(m);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Sub-millisecond full-text search across all indexed workspaces/models for this user.
+    pub fn search_fts(&self, user_hash: &str, query: &str, limit: usize) -> Result<Vec<FtsHit>> {
+        let terms: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("\"{}\"*", t.replace('"', "")))
+            .collect();
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fts_expr = terms.join(" OR ");
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT model_name, workspace_name, object_kind, table_name, object_name, expression, description
+             FROM catalog_fts
+             WHERE user_hash = ?1 AND catalog_fts MATCH ?2
+             ORDER BY rank
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![user_hash, fts_expr, limit as i64], |r| {
+            Ok(FtsHit {
+                model_name: r.get(0)?,
+                workspace_name: r.get(1)?,
+                object_kind: r.get(2)?,
+                table_name: r.get(3)?,
+                object_name: r.get(4)?,
+                expression: r.get(5)?,
+                description: r.get(6)?,
+            })
+        })?;
+        let mut hits = Vec::new();
+        for r in rows {
+            hits.push(r?);
+        }
+        Ok(hits)
+    }
+
+    pub fn get_dim_profile(
+        &self,
+        user_hash: &str,
+        model_id: &str,
+        refresh_gen: &str,
+        table: &str,
+        column: &str,
+    ) -> Option<Value> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT profile_json FROM dim_cache WHERE user_hash=?1 AND model_id=?2 AND refresh_gen=?3 AND table_name=?4 AND column_name=?5",
+                params![user_hash, model_id, refresh_gen, table, column],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn put_dim_profile(
+        &self,
+        user_hash: &str,
+        model_id: &str,
+        refresh_gen: &str,
+        table: &str,
+        column: &str,
+        profile: &Value,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO dim_cache VALUES (?1,?2,?3,?4,?5,?6)",
+            params![
+                user_hash,
+                model_id,
+                refresh_gen,
+                table,
+                column,
+                serde_json::to_string(profile)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_query_rows(
+        &self,
+        user_hash: &str,
+        model_id: &str,
+        refresh_gen: &str,
+        dax_hash: &str,
+    ) -> Option<Vec<Map<String, Value>>> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT rows_json FROM query_cache WHERE user_hash=?1 AND model_id=?2 AND refresh_gen=?3 AND dax_hash=?4",
+                params![user_hash, model_id, refresh_gen, dax_hash],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn put_query_rows(
+        &self,
+        user_hash: &str,
+        model_id: &str,
+        refresh_gen: &str,
+        dax_hash: &str,
+        rows: &[Map<String, Value>],
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO query_cache VALUES (?1,?2,?3,?4,?5)",
+            params![
+                user_hash,
+                model_id,
+                refresh_gen,
+                dax_hash,
+                serde_json::to_string(rows)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Execute an async fetcher with in-flight deduplication per `(user, model, refresh, dax_hash)`.
+    pub async fn run_deduped<F, Fut>(&self, key: String, fetcher: F) -> Result<(Vec<Map<String, Value>>, bool)>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<Map<String, Value>>>>,
+    {
+        let mut rx_opt = None;
+        let tx_owned = {
+            let mut map = self.inflight.lock().await;
+            if let Some(existing) = map.get(&key) {
+                rx_opt = Some(existing.subscribe());
+                None
+            } else {
+                let (tx, _) = broadcast::channel(4);
+                map.insert(key.clone(), tx.clone());
+                Some(tx)
+            }
+        };
+
+        if let Some(mut rx) = rx_opt {
+            return match rx.recv().await {
+                Ok(Ok(rows)) => Ok((rows, true)),
+                Ok(Err(msg)) => Err(anyhow::anyhow!(msg)),
+                Err(e) => Err(anyhow::anyhow!("in-flight dedupe recv error: {e}")),
+            };
+        }
+
+        let res = fetcher().await;
+        self.inflight.lock().await.remove(&key);
+        if let Some(tx) = tx_owned {
+            let broadcast_val = res.as_ref().map(Clone::clone).map_err(|e| e.to_string());
+            let _ = tx.send(broadcast_val);
+        }
+        Ok((res?, false))
+    }
+}
+
+pub fn default_cache_path() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    std::path::PathBuf::from(home)
+        .join(".cache")
+        .join("fabric-semantic-router")
+        .join("index.db")
+}
+
+pub fn shared_cache(path: Option<&Path>) -> Result<Arc<LocalCache>> {
+    match path {
+        Some(p) => Ok(Arc::new(LocalCache::open(p)?)),
+        None => Ok(Arc::new(LocalCache::open(&default_cache_path())?)),
+    }
+}

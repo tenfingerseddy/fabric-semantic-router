@@ -1,0 +1,30 @@
+[package]
+name = "fabric-semantic-router"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Blazing-fast single-binary Rust MCP server across live Microsoft Fabric Semantic Models"
+repository = "https://github.com/tenfingerseddy/fabric-semantic-router"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+axum = "0.7"
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
