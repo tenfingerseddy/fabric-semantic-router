@@ -1,0 +1,212 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/tenfingerseddy/fabric-semantic-router/blob/main/schemas/virtual-ontology.v1.schema.json",
+  "title": "Virtual Ontology v1 (Served Runtime Snapshot)",
+  "description": "Metadata-only, immutable, SHA-256 versioned cross-model semantic overlay for Microsoft Fabric Semantic Models. Zero raw data rows, zero raw DAX bodies, and zero unconfirmed AI drafts.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "version", "generatedAt", "models", "concepts", "metrics", "links"],
+  "properties": {
+    "schemaVersion": { "const": "1.0" },
+    "version": { "type": "string", "minLength": 1 },
+    "generatedAt": { "type": "string", "format": "date-time" },
+    "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "models": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/model" }
+    },
+    "concepts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/concept" }
+    },
+    "metrics": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/metric" }
+    },
+    "links": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/link" }
+    }
+  },
+  "$defs": {
+    "servedState": {
+      "type": "string",
+      "enum": ["auto", "certified", "conflicted"],
+      "description": "Only verified or actively flagged facts may appear in the served runtime snapshot; unconfirmed AI drafts live in gaps.v1.json."
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "updatedAt"],
+      "properties": {
+        "source": { "type": "string", "enum": ["router_auto", "steward", "semanticus", "local_ai_confirmed"] },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "actor": { "type": "string" },
+        "decisionRef": { "type": "string" }
+      }
+    },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["modelId", "workspaceId", "workspaceName", "name", "status", "schemaHash", "refreshGen"],
+      "properties": {
+        "modelId": { "type": "string", "minLength": 1 },
+        "workspaceId": { "type": "string", "minLength": 1 },
+        "workspaceName": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "domain": { "type": "string" },
+        "status": { "type": "string", "enum": ["certified", "promoted", "working", "deprecated"] },
+        "defaultDateColumn": { "type": ["string", "null"] },
+        "schemaHash": { "type": "string", "minLength": 1 },
+        "refreshGen": { "type": "string", "minLength": 1 },
+        "quality": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "readinessGrade": { "type": "string" },
+            "readinessScore": { "type": "number", "minimum": 0, "maximum": 100 }
+          }
+        }
+      }
+    },
+    "concept": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "synonyms", "keyType", "bindings", "state", "provenance"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "synonyms": { "type": "array", "items": { "type": "string" } },
+        "keyType": { "type": "string" },
+        "bindings": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["modelId", "table", "keyColumn"],
+            "properties": {
+              "modelId": { "type": "string", "minLength": 1 },
+              "table": { "type": "string", "minLength": 1 },
+              "keyColumn": { "type": "string", "minLength": 1 },
+              "labelColumn": { "type": ["string", "null"] },
+              "parentColumn": { "type": ["string", "null"] },
+              "sourceBinding": { "type": ["string", "null"] }
+            }
+          }
+        },
+        "state": { "$ref": "#/$defs/servedState" },
+        "provenance": { "$ref": "#/$defs/provenance" }
+      }
+    },
+    "metric": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "synonyms", "safety", "bindings", "state", "provenance"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "synonyms": { "type": "array", "items": { "type": "string" } },
+        "unit": { "type": ["string", "null"] },
+        "polarity": { "type": ["string", "null"], "enum": ["higher_is_better", "lower_is_better", "neutral", null] },
+        "ownerModelId": { "type": ["string", "null"] },
+        "ownerTeam": { "type": ["string", "null"] },
+        "safety": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["additivity", "blockedOps", "detectedBy"],
+          "properties": {
+            "additivity": { "type": "string", "enum": ["additive", "semi_additive_time", "non_additive"] },
+            "blockedOps": { "type": "array", "items": { "type": "string" } },
+            "detectedBy": { "type": "string", "enum": ["dax_ast", "format_or_name", "dual_axis_math", "steward"] }
+          }
+        },
+        "bindings": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["modelId", "table", "measure", "role"],
+            "properties": {
+              "modelId": { "type": "string", "minLength": 1 },
+              "table": { "type": "string", "minLength": 1 },
+              "measure": { "type": "string", "minLength": 1 },
+              "role": { "type": "string", "enum": ["canonical", "alternate"] },
+              "grain": { "type": ["string", "null"] },
+              "defaultDateAxis": { "type": ["string", "null"] },
+              "daxHash": { "type": ["string", "null"] },
+              "modelHash": { "type": ["string", "null"] },
+              "evidenceTier": { "type": ["string", "null"], "enum": ["L1", "L2", "L3", null] },
+              "formulaSummary": { "type": ["string", "null"] },
+              "verifiedAt": { "type": ["string", "null"], "format": "date-time" }
+            }
+          }
+        },
+        "state": { "$ref": "#/$defs/servedState" },
+        "provenance": { "$ref": "#/$defs/provenance" }
+      }
+    },
+    "link": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "conceptId", "from", "to", "cardinality", "joinSafety", "verification", "state", "provenance"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "conceptId": { "type": "string", "minLength": 1 },
+        "from": { "$ref": "#/$defs/columnRef" },
+        "to": { "$ref": "#/$defs/columnRef" },
+        "cardinality": { "type": "string", "enum": ["1:1", "1:N", "N:1", "M:N"] },
+        "joinSafety": { "type": "string", "enum": ["safe_treatas", "steward_only"] },
+        "xref": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["modelId", "table", "fromColumn", "toColumn"],
+          "properties": {
+            "modelId": { "type": "string" },
+            "table": { "type": "string" },
+            "fromColumn": { "type": "string" },
+            "toColumn": { "type": "string" }
+          }
+        },
+        "grainRule": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["fromGrain", "toGrain", "alignColumn"],
+          "properties": {
+            "fromGrain": { "type": "string" },
+            "toGrain": { "type": "string" },
+            "alignColumn": { "type": "string" }
+          }
+        },
+        "verification": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["overlapPct", "fromUniquePct", "toUniquePct", "nullKeyPct", "coincidencePassed", "verifiedAt"],
+          "properties": {
+            "overlapPct": { "type": "number", "minimum": 0, "maximum": 100 },
+            "fromUniquePct": { "type": "number", "minimum": 0, "maximum": 100 },
+            "toUniquePct": { "type": "number", "minimum": 0, "maximum": 100 },
+            "nullKeyPct": { "type": "number", "minimum": 0, "maximum": 100 },
+            "coincidencePassed": { "type": "boolean" },
+            "verifiedAt": { "type": "string", "format": "date-time" }
+          }
+        },
+        "state": { "$ref": "#/$defs/servedState" },
+        "provenance": { "$ref": "#/$defs/provenance" }
+      }
+    },
+    "columnRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["modelId", "table", "column"],
+      "properties": {
+        "modelId": { "type": "string", "minLength": 1 },
+        "table": { "type": "string", "minLength": 1 },
+        "column": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/tenfingerseddy/fabric-semantic-router/blob/main/schemas/gaps.v1.schema.json",
+  "title": "Virtual Ontology Gap Queue v1 (Companion Mutable Inbox)",
+  "description": "Mutable companion queue holding open business-clarity gaps and unconfirmed AI drafts until a human confirms, edits, or ignores them.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "updatedAt", "gaps"],
+  "properties": {
+    "schemaVersion": { "const": "1.0" },
+    "updatedAt": { "type": "string", "format": "date-time" },
+    "gaps": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/gap" }
+    }
+  },
+  "$defs": {
+    "gap": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id", "kind", "severity", "impactScore", "modelIds",
+        "affectedRefs", "promptPlain", "options", "evidenceCount", "status", "updatedAt"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": {
+          "type": "string",
+          "enum": ["kpi_conflict", "unmatched_slang", "missing_description", "borderline_link", "stale_binding"]
+        },
+        "severity": { "type": "string", "enum": ["low", "medium", "high"] },
+        "impactScore": { "type": "number", "minimum": 0 },
+        "modelIds": { "type": "array", "items": { "type": "string" } },
+        "affectedRefs": { "type": "array", "items": { "type": "string" } },
+        "promptPlain": { "type": "string", "minLength": 1 },
+        "options": { "type": "array", "minItems": 2, "items": { "type": "string" } },
+        "proposedPatch": { "type": ["object", "null"] },
+        "evidenceCount": { "type": "integer", "minimum": 1 },
+        "status": {
+          "type": "string",
+          "enum": ["open", "confirmed", "edited", "ignored", "auto_resolved"]
+        },
+        "decisionRef": { "type": ["string", "null"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    }
+  }
+}
