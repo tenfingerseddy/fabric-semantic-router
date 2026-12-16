@@ -208,8 +208,41 @@ fn can_reach(adj: &HashMap<&str, Vec<&str>>, start: &str, target: &str) -> bool 
     false
 }
 
-/// Build safe, bounded `SUMMARIZECOLUMNS` + `TREATAS` + `TOPN` + `ORDER BY` DAX.
+/// Format a filter value as a valid DAX literal based on ISO date pattern or column dataType.
+/// Fixes Power BI TREATAS type mismatches on integer Year / numeric / Date columns.
+pub fn format_dax_literal(val: &str, data_type: Option<&str>) -> String {
+    let trimmed = val.trim();
+    // ISO date YYYY-MM-DD -> DATE(Y, M, D)
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.len() == 3 && parts[0].len() == 4 && parts[1].len() == 2 && parts[2].len() == 2 {
+        if let (Ok(y), Ok(m), Ok(d)) = (
+            parts[0].parse::<u32>(),
+            parts[1].parse::<u32>(),
+            parts[2].parse::<u32>(),
+        ) {
+            if (1..=12).contains(&m) && (1..=31).contains(&d) {
+                return format!("DATE({y}, {m}, {d})");
+            }
+        }
+    }
+    if let Some(dt) = data_type {
+        let dl = dt.to_lowercase();
+        let is_num = matches!(
+            dl.as_str(),
+            "int64" | "integer" | "double" | "decimal" | "currency" | "whole number"
+        );
+        if is_num && trimmed.parse::<f64>().is_ok() {
+            return trimmed.to_string();
+        }
+    }
+    quote_dax_str(trimmed)
+}
+
+/// Build safe, bounded `SUMMARIZECOLUMNS` + `TREATAS`/`FILTER` + `TOPN` + `ORDER BY` DAX.
+/// Supports `is`, `is_not`, `from` (>=), `after` (>), `up_to` (<=), `before` (<), and `between`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_structured_dax(
+    schema: &ModelSchema,
     measures: &[String],
     group_by: &[String],
     filters: &[FilterSpec],
@@ -231,23 +264,52 @@ pub fn build_structured_dax(
             continue;
         }
         let (t, c) = split_table_column(&f.column)?;
-        let vals = f
-            .values
+        let col_dt = schema
+            .columns
             .iter()
-            .map(|v| quote_dax_str(v))
-            .collect::<Vec<_>>()
-            .join(", ");
-        if f.op.eq_ignore_ascii_case("is_not") {
-            args.push(format!(
-                "FILTER(ALL({}[{}]), NOT({}[{}] IN {{{}}}))",
-                quote_table(&t),
-                c,
-                quote_table(&t),
-                c,
-                vals
-            ));
-        } else {
-            args.push(format!("TREATAS({{{vals}}}, {}[{c}])", quote_table(&t)));
+            .find(|cm| cm.table.eq_ignore_ascii_case(&t) && cm.name.eq_ignore_ascii_case(&c))
+            .map(|cm| cm.data_type.as_str());
+        let qt = quote_table(&t);
+        let op = f.op.trim().to_lowercase();
+        match op.as_str() {
+            "is_not" => {
+                let vals = f
+                    .values
+                    .iter()
+                    .map(|v| format_dax_literal(v, col_dt))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                args.push(format!("FILTER(ALL({qt}[{c}]), NOT({qt}[{c}] IN {{{vals}}}))"));
+            }
+            "from" | "after" | "up_to" | "before" => {
+                let sym = match op.as_str() {
+                    "from" => ">=",
+                    "after" => ">",
+                    "up_to" => "<=",
+                    _ => "<",
+                };
+                let lit = format_dax_literal(&f.values[0], col_dt);
+                args.push(format!("FILTER(ALL({qt}[{c}]), {qt}[{c}] {sym} {lit})"));
+            }
+            "between" => {
+                if f.values.len() < 2 {
+                    bail!("Filter op 'between' on '{}' requires 2 values [start, end].", f.column);
+                }
+                let lo = format_dax_literal(&f.values[0], col_dt);
+                let hi = format_dax_literal(&f.values[1], col_dt);
+                args.push(format!(
+                    "FILTER(ALL({qt}[{c}]), {qt}[{c}] >= {lo} && {qt}[{c}] <= {hi})"
+                ));
+            }
+            _ => {
+                let vals = f
+                    .values
+                    .iter()
+                    .map(|v| format_dax_literal(v, col_dt))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                args.push(format!("TREATAS({{{vals}}}, {qt}[{c}])"));
+            }
         }
     }
     for m in measures {

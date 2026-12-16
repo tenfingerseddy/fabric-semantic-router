@@ -550,6 +550,7 @@ impl RouterEngine {
         };
 
         let mut warnings = Vec::new();
+        let mut resolved_filters: Vec<Value> = Vec::new();
         let (dax, statement) = if let Some(raw_dax) = spec.dax.as_deref() {
             if let Err(e) = validate_readonly_dax(raw_dax, &schema) {
                 return json!({
@@ -562,6 +563,38 @@ impl RouterEngine {
             }
             (raw_dax.trim().to_string(), format!("Executed read-only DAX against {}.", schema.model_name))
         } else {
+            // Auto-resolve fuzzy string filter spellings against user-scoped dim_cache (<0.1ms, zero extra calls)
+            for f in &mut spec.filters {
+                if !matches!(f.op.to_lowercase().as_str(), "is" | "is_not") {
+                    continue;
+                }
+                let Ok((ft, fc)) = split_table_column(&f.column) else { continue };
+                let Some(prof) = self.cache.get_dim_profile(&user_hash, &schema.model_id, &schema.refresh_gen, &ft, &fc) else {
+                    continue;
+                };
+                let Some(real_vals) = prof["values"].as_array() else { continue };
+                let real_strs: Vec<&str> = real_vals.iter().filter_map(|v| v.as_str()).collect();
+                for v in &mut f.values {
+                    if real_strs.contains(&v.as_str()) {
+                        continue;
+                    }
+                    let vl = v.to_lowercase();
+                    // 1. Unique case-insensitive exact match ("north" -> "North")
+                    let exact_ci: Vec<&str> = real_strs.iter().copied().filter(|r| r.to_lowercase() == vl).collect();
+                    let matched = if exact_ci.len() == 1 {
+                        Some(exact_ci[0])
+                    } else {
+                        // 2. Unique substring match ("contoso" -> "Contoso Energy")
+                        let sub: Vec<&str> = real_strs.iter().copied().filter(|r| r.to_lowercase().contains(&vl)).collect();
+                        if sub.len() == 1 { Some(sub[0]) } else { None }
+                    };
+                    if let Some(mval) = matched {
+                        resolved_filters.push(json!({ "column": f.column, "from": v.clone(), "to": mval }));
+                        *v = mval.to_string();
+                    }
+                }
+            }
+
             // Check active relationship reachability BEFORE hitting Fabric
             let mut cols: Vec<String> = spec.group_by.clone();
             cols.extend(spec.filters.iter().map(|f| f.column.clone()));
@@ -590,6 +623,7 @@ impl RouterEngine {
             }
 
             match build_structured_dax(
+                &schema,
                 &spec.measures,
                 &spec.group_by,
                 &spec.filters,
@@ -622,6 +656,7 @@ impl RouterEngine {
                 "deduped": false,
                 "row_count": rows.len(),
                 "rows": rows,
+                "resolved_filters": resolved_filters,
                 "warnings": warnings,
                 "elapsed_ms": elapsed_ms(t0),
             });
@@ -675,17 +710,20 @@ impl RouterEngine {
             "deduped": deduped,
             "row_count": capped.len(),
             "rows": capped,
+            "resolved_filters": resolved_filters,
             "warnings": warnings,
             "elapsed_ms": elapsed_ms(t0),
         })
     }
 
-    /// Tool 4: `explain` — single-shot parallel top-drivers breakdown + non-additive guard + why-is-this-blank diagnosis.
+    /// Tool 4: `explain` — single-shot parallel top-drivers breakdown, period-over-period variance
+    /// attribution (`compare_filters`), non-additive guard (+ math check), and why-is-this-blank diagnosis.
     pub async fn explain(
         &self,
         model_name: &str,
         measure_name: &str,
         filters: Vec<FilterSpec>,
+        compare_filters: Vec<FilterSpec>,
         decompose_by: Option<&str>,
         top_k: usize,
     ) -> Result<Value> {
@@ -698,16 +736,35 @@ impl RouterEngine {
             .ok_or_else(|| anyhow!("Measure '{measure_name}' not found in '{}'", schema.model_name))?
             .clone();
 
-        // 1. Re-derive the cell value under filters
+        // 1. Re-derive current (and optional comparison) cell value in parallel
         let cell_spec = SingleQuerySpec {
             model: schema.model_name.clone(),
             measures: vec![measure.name.clone()],
             filters: filters.clone(),
             ..Default::default()
         };
-        let cell_res = self.run_one_query(cell_spec, &[]).await;
+        let (cell_res, prev_res_opt) = if compare_filters.is_empty() {
+            (self.run_one_query(cell_spec, &[]).await, None)
+        } else {
+            let prev_spec = SingleQuerySpec {
+                model: schema.model_name.clone(),
+                measures: vec![measure.name.clone()],
+                filters: compare_filters.clone(),
+                ..Default::default()
+            };
+            let (c, p) = tokio::join!(self.run_one_query(cell_spec, &[]), self.run_one_query(prev_spec, &[]));
+            (c, Some(p))
+        };
         let cell_val = cell_res["rows"]
             .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|r| r.as_object())
+            .and_then(|o| o.values().next())
+            .cloned()
+            .unwrap_or(Value::Null);
+        let prev_val = prev_res_opt
+            .as_ref()
+            .and_then(|r| r["rows"].as_array())
             .and_then(|arr| arr.first())
             .and_then(|r| r.as_object())
             .and_then(|o| o.values().next())
@@ -755,7 +812,7 @@ impl RouterEngine {
 
         // 3. Refuse misleading sum-of-parts breakdown on non-additive ratios/distinct counts!
         if !measure.additive {
-            return Ok(json!({
+            let mut out = json!({
                 "model": schema.model_name,
                 "measure": measure.name,
                 "expression": measure.expression,
@@ -769,7 +826,15 @@ impl RouterEngine {
                     )
                 },
                 "elapsed_ms": elapsed_ms(t0),
-            }));
+            });
+            if !compare_filters.is_empty() {
+                let (cur, prev) = (cell_val.as_f64().unwrap_or(0.0), prev_val.as_f64().unwrap_or(0.0));
+                out["comparison"] = json!({
+                    "previous_value": prev_val,
+                    "delta": ((cur - prev) * 10000.0).round() / 10000.0,
+                });
+            }
+            return Ok(out);
         }
 
         // 4. Single-shot parallel top-driver fan-out across candidate dimensions!
@@ -812,6 +877,134 @@ impl RouterEngine {
         };
 
         let total_num = cell_val.as_f64().unwrap_or(0.0);
+
+        // 4a. Period-over-period variance driver attribution when `compare_filters` is provided!
+        if !compare_filters.is_empty() {
+            let prev_num = prev_val.as_f64().unwrap_or(0.0);
+            let total_delta = total_num - prev_num;
+            let total_delta_pct = if prev_num.abs() > 1e-9 {
+                Some(((total_delta / prev_num) * 1000.0).round() / 10.0)
+            } else {
+                None
+            };
+            let var_cap = (k * 4).clamp(20, 100);
+            let var_futs = candidates.iter().map(|dim| {
+                let s_cur = SingleQuerySpec {
+                    model: schema.model_name.clone(),
+                    measures: vec![measure.name.clone()],
+                    group_by: vec![dim.clone()],
+                    filters: filters.clone(),
+                    top: Some(var_cap),
+                    sort_by: Some(measure.name.clone()),
+                    descending: true,
+                    max_rows: var_cap,
+                    ..Default::default()
+                };
+                let s_prev = SingleQuerySpec {
+                    model: schema.model_name.clone(),
+                    measures: vec![measure.name.clone()],
+                    group_by: vec![dim.clone()],
+                    filters: compare_filters.clone(),
+                    top: Some(var_cap),
+                    sort_by: Some(measure.name.clone()),
+                    descending: true,
+                    max_rows: var_cap,
+                    ..Default::default()
+                };
+                async move {
+                    let (rc, rp) = tokio::join!(self.run_one_query(s_cur, &[]), self.run_one_query(s_prev, &[]));
+                    (dim.clone(), rc, rp)
+                }
+            });
+            let var_results = join_all(var_futs).await;
+
+            let mut best_dim = String::new();
+            let mut best_abs_cov = -1.0f64;
+            let mut best_drivers: Vec<Value> = Vec::new();
+            let mut alternatives: Vec<String> = Vec::new();
+
+            for (dim, rc, rp) in var_results {
+                if !rc["ok"].as_bool().unwrap_or(false) && !rp["ok"].as_bool().unwrap_or(false) {
+                    continue;
+                }
+                let (_, col_only) = split_table_column(&dim).unwrap_or_else(|_| (String::new(), dim.clone()));
+                let mut map: std::collections::BTreeMap<String, (f64, f64)> = std::collections::BTreeMap::new();
+                if let Some(rows) = rc["rows"].as_array() {
+                    for r in rows {
+                        let key = r.get(&col_only).and_then(val_as_key).unwrap_or_else(|| "(Blank)".into());
+                        let v = r.get(&measure.name).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        map.entry(key).or_insert((0.0, 0.0)).0 += v;
+                    }
+                }
+                if let Some(rows) = rp["rows"].as_array() {
+                    for r in rows {
+                        let key = r.get(&col_only).and_then(val_as_key).unwrap_or_else(|| "(Blank)".into());
+                        let v = r.get(&measure.name).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        map.entry(key).or_insert((0.0, 0.0)).1 += v;
+                    }
+                }
+                if map.is_empty() {
+                    continue;
+                }
+                let mut rows_v: Vec<(f64, Value)> = map
+                    .into_iter()
+                    .map(|(member, (cur, prev))| {
+                        let d = ((cur - prev) * 100.0).round() / 100.0;
+                        let dpct = if prev.abs() > 1e-9 {
+                            Some(((d / prev) * 1000.0).round() / 10.0)
+                        } else {
+                            None
+                        };
+                        let contrib = if total_delta.abs() > 1e-9 {
+                            ((d / total_delta) * 1000.0).round() / 10.0
+                        } else {
+                            0.0
+                        };
+                        (
+                            d.abs(),
+                            json!({
+                                "member": member,
+                                "current": (cur * 100.0).round() / 100.0,
+                                "previous": (prev * 100.0).round() / 100.0,
+                                "delta": d,
+                                "delta_pct": dpct,
+                                "contribution_to_change_pct": contrib,
+                            }),
+                        )
+                    })
+                    .collect();
+                rows_v.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                let top_sum: f64 = rows_v.iter().take(k).map(|x| x.0).sum();
+                let cov = top_sum / total_delta.abs().max(1.0)
+                    + if rows_v.len() >= 2 && rows_v.len() <= 12 { 0.2 } else { 0.0 };
+                alternatives.push(dim.clone());
+                if cov > best_abs_cov {
+                    best_abs_cov = cov;
+                    best_dim = dim;
+                    best_drivers = rows_v.into_iter().take(k).map(|x| x.1).collect();
+                }
+            }
+            alternatives.retain(|d| d != &best_dim);
+
+            return Ok(json!({
+                "model": schema.model_name,
+                "measure": measure.name,
+                "expression": measure.expression,
+                "additive": true,
+                "current_value": cell_val,
+                "previous_value": prev_val,
+                "delta": (total_delta * 100.0).round() / 100.0,
+                "delta_pct": total_delta_pct,
+                "variance_drivers": {
+                    "dimension": best_dim,
+                    "rows": best_drivers,
+                    "alternatives": alternatives,
+                },
+                "elapsed_ms": elapsed_ms(t0),
+            }));
+        }
+
+        // 4b. Single-period parallel top-driver fan-out + mathematical sum-of-parts additivity check
         let fan_futs = candidates.iter().map(|dim| {
             let spec = SingleQuerySpec {
                 model: schema.model_name.clone(),
@@ -858,6 +1051,32 @@ impl RouterEngine {
                 };
                 covered += num.abs();
                 formatted.push(json!({ "member": member, "value": val_v, "share_pct": share }));
+            }
+            // Mathematical sum-of-parts check: if a complete breakdown (rows < k) disagrees with total > 5%, flag non-additive!
+            let signed_sum: f64 = rows
+                .iter()
+                .map(|r| r.get(&measure.name).and_then(|x| x.as_f64()).unwrap_or(0.0))
+                .sum();
+            if rows.len() < k
+                && total_num.abs() > 1e-9
+                && ((signed_sum - total_num).abs() / total_num.abs()) > 0.05
+            {
+                return Ok(json!({
+                    "model": schema.model_name,
+                    "measure": measure.name,
+                    "expression": measure.expression,
+                    "additive": false,
+                    "value": cell_val,
+                    "contributors": {
+                        "skipped": true,
+                        "additive_check": "failed_sum_of_parts",
+                        "reason": format!(
+                            "Sum of parts across '{}' ({:.2}) does not match total ({:.2}); refusing misleading driver shares.",
+                            dim, signed_sum, total_num
+                        )
+                    },
+                    "elapsed_ms": elapsed_ms(t0),
+                }));
             }
             // Score: concentration in top-K with bonus for concise dimensions
             let coverage = if total_num.abs() > 1e-9 {

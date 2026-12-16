@@ -126,6 +126,8 @@ async fn exec_queries(
             "sm-fin" => vec![
                 json!({ "[Table]": "AssetCost", "[Name]": "AssetId", "[DataType]": "String", "[IsHidden]": false, "[IsKey]": true }),
                 json!({ "[Table]": "AssetCost", "[Name]": "CostCenter", "[DataType]": "String", "[IsHidden]": false, "[IsKey]": false }),
+                json!({ "[Table]": "AssetCost", "[Name]": "Year", "[DataType]": "Integer", "[IsHidden]": false, "[IsKey]": false }),
+                json!({ "[Table]": "AssetCost", "[Name]": "TxnDate", "[DataType]": "Date", "[IsHidden]": false, "[IsKey]": false }),
                 json!({ "[Table]": "DimRegion", "[Name]": "Region", "[DataType]": "String", "[IsHidden]": false, "[IsKey]": false }),
             ],
             "sm-sales" => vec![
@@ -164,6 +166,13 @@ async fn exec_queries(
                     "[FormatString]": "$#,0.00", "[Description]": "Finance revenue net of rebates",
                     "[DisplayFolder]": "Finance", "[IsHidden]": false
                 }),
+                // Opaque non-additive measure with masked Expression (caught by math sum-of-parts check!)
+                json!({
+                    "[Table]": "AssetCost", "[Name]": "Index Score",
+                    "[Expression]": "",
+                    "[FormatString]": "0.0", "[Description]": "Composite index",
+                    "[DisplayFolder]": "Finance", "[IsHidden]": false
+                }),
             ],
             "sm-sales" => vec![
                 json!({
@@ -199,6 +208,28 @@ async fn exec_queries(
         ]
     } else if q.contains("EmptyFilterVal") {
         vec![json!({ "[Total Annual Cost]": Value::Null })]
+    } else if q.contains("Index Score") && (q.contains("DimRegion[Region]") || q.contains("'DimRegion'[Region]")) {
+        // Parts (80 + 75 = 155) do NOT sum to grand total (78.0)!
+        vec![
+            json!({ "DimRegion[Region]": "Region-A", "[Index Score]": 80.0 }),
+            json!({ "DimRegion[Region]": "Region-B", "[Index Score]": 75.0 }),
+        ]
+    } else if q.contains("Index Score") {
+        vec![json!({ "[Index Score]": 78.0 })]
+    } else if q.contains("2025") && (q.contains("DimRegion[Region]") || q.contains("'DimRegion'[Region]")) && q.contains("Total Annual Cost") {
+        vec![
+            json!({ "DimRegion[Region]": "Region-A", "[Total Annual Cost]": 318001.10 }),
+            json!({ "DimRegion[Region]": "Region-B", "[Total Annual Cost]": 245000.30 }),
+        ]
+    } else if q.contains("2024") && (q.contains("DimRegion[Region]") || q.contains("'DimRegion'[Region]")) && q.contains("Total Annual Cost") {
+        vec![
+            json!({ "DimRegion[Region]": "Region-A", "[Total Annual Cost]": 233001.10 }),
+            json!({ "DimRegion[Region]": "Region-B", "[Total Annual Cost]": 255000.30 }),
+        ]
+    } else if q.contains("2025") && q.contains("Total Annual Cost") {
+        vec![json!({ "[Total Annual Cost]": 563001.40 })]
+    } else if q.contains("2024") && q.contains("Total Annual Cost") {
+        vec![json!({ "[Total Annual Cost]": 488001.40 })]
     } else if (q.contains("DimRegion[Region]") || q.contains("'DimRegion'[Region]")) && q.contains("Total Annual Cost") && q.contains("Net Revenue") {
         vec![
             json!({ "DimRegion[Region]": "Region-B", "[Total Annual Cost]": 255000.30, "[Net Revenue]": 510000.60 }),
@@ -388,11 +419,11 @@ async fn full_24_check_suite_and_speed_bars() {
     assert_eq!(p2["values"].as_array().unwrap().len(), 1);
 
     // Checks 19-21: Explain additive drivers (parallel), refuse non-additive ratio split, blank diagnosis
-    let exp_ok = eng_a.explain("Finance_SM", "Total Annual Cost", vec![], None, 5).await.unwrap();
+    let exp_ok = eng_a.explain("Finance_SM", "Total Annual Cost", vec![], vec![], None, 5).await.unwrap();
     assert_eq!(exp_ok["additive"], true);
     assert!(!exp_ok["contributors"]["rows"].as_array().unwrap().is_empty(), "check 19: parallel driver breakdown");
 
-    let exp_ratio = eng_a.explain("Operations_SM", "Utilization %", vec![], None, 5).await.unwrap();
+    let exp_ratio = eng_a.explain("Operations_SM", "Utilization %", vec![], vec![], None, 5).await.unwrap();
     assert_eq!(exp_ratio["contributors"]["skipped"], true, "check 20: non-additive ratio split refused");
 
     let exp_blank = eng_a
@@ -404,6 +435,7 @@ async fn full_24_check_suite_and_speed_bars() {
                 values: vec!["EmptyFilterVal".into()],
                 op: "is".into(),
             }],
+            vec![],
             None,
             5,
         )
@@ -505,12 +537,100 @@ async fn full_24_check_suite_and_speed_bars() {
     assert!(reached_100k.len() >= 20, "check 27: 100k dense cyclic BFS reached >=20 nodes");
     assert!(bfs_100k_ms <= 120.0, "check 27: 100k dense cyclic BFS <= 120ms in debug (got {bfs_100k_ms}ms)");
 
+    // Check 28: ISO date `between` range filter + numeric Integer literal (no quotes around 2025!)
+    let range_res = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            filters: vec![
+                FilterSpec {
+                    column: "AssetCost[TxnDate]".into(),
+                    values: vec!["2025-01-01".into(), "2025-06-30".into()],
+                    op: "between".into(),
+                },
+                FilterSpec {
+                    column: "AssetCost[Year]".into(),
+                    values: vec!["2025".into()],
+                    op: "is".into(),
+                },
+            ],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    let rdax = range_res["dax"].as_str().unwrap_or("");
+    assert!(rdax.contains("DATE(2025, 1, 1)") && rdax.contains("DATE(2025, 6, 30)"), "check 28a: ISO date between -> DATE()");
+    assert!(rdax.contains("TREATAS({2025}, 'AssetCost'[Year])"), "check 28b: Integer Year formatted bare without quotes; got: {rdax}");
+
+    // Check 29: Automatic fuzzy value resolution from cached dim_cache ("region-a" -> "Region-A")
+    let fuzzy_res = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            filters: vec![FilterSpec {
+                column: "DimRegion[Region]".into(),
+                values: vec!["region-a".into()],
+                op: "is".into(),
+            }],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(fuzzy_res["resolved_filters"][0]["to"], "Region-A", "check 29: fuzzy resolved region-a -> Region-A");
+    assert!(fuzzy_res["dax"].as_str().unwrap_or("").contains("\"Region-A\""));
+
+    // Check 30: Single-shot parallel period-over-period variance attribution (2025 vs 2024)
+    let var_exp = eng_a
+        .explain(
+            "Finance_SM",
+            "Total Annual Cost",
+            vec![FilterSpec { column: "AssetCost[Year]".into(), values: vec!["2025".into()], op: "is".into() }],
+            vec![FilterSpec { column: "AssetCost[Year]".into(), values: vec!["2024".into()], op: "is".into() }],
+            Some("DimRegion[Region]"),
+            5,
+        )
+        .await
+        .unwrap();
+    assert_eq!(var_exp["delta"], 75000.0, "check 30a: exact YoY delta (+75k)");
+    let top_driver = &var_exp["variance_drivers"]["rows"][0];
+    assert_eq!(top_driver["member"], "Region-A", "check 30b: Region-A ranked #1 variance driver");
+    assert_eq!(top_driver["delta"], 85000.0, "check 30c: Region-A +85k delta");
+
+    // Check 31: Mathematical sum-of-parts non-additive fallback (masked Expression on Index Score)
+    let math_guard = eng_a
+        .explain("Finance_SM", "Index Score", vec![], vec![], Some("DimRegion[Region]"), 5)
+        .await
+        .unwrap();
+    assert_eq!(math_guard["additive"], false, "check 31a: math sum-of-parts caught non-additive measure");
+    assert_eq!(math_guard["contributors"]["additive_check"], "failed_sum_of_parts", "check 31b: refused misleading shares");
+
+    // Check 32: MCP tools/call for explain with compare_filters
+    let mcp_var = handle_rpc(
+        &eng_a,
+        &json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "explain",
+                "arguments": {
+                    "model": "Finance_SM",
+                    "measure": "Total Annual Cost",
+                    "filters": [{"column": "AssetCost[Year]", "values": ["2025"], "op": "is"}],
+                    "compare_filters": [{"column": "AssetCost[Year]", "values": ["2024"], "op": "is"}],
+                    "decompose_by": "DimRegion[Region]"
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(mcp_var["result"]["content"][0]["text"].as_str().unwrap().contains("variance_drivers"), "check 32: MCP explain compare_filters");
+
     // Emit concise benchmark metrics line for eval.sh
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 27,
-            "suite_total": 27,
+            "suite_passed": 32,
+            "suite_total": 32,
             "discover_p50_ms": discover_ms,
             "cache_hit_ms": warm_q["elapsed_ms"],
             "batch_speedup_x": (speedup * 100.0).round() / 100.0,

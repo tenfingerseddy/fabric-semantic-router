@@ -65,13 +65,14 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "explain",
-            "description": "Single-shot parallel root-cause explanation of a live measure: ranks top additive drivers across dimensions in parallel, refuses misleading non-additive ratio splits, and diagnoses why a cell is blank.",
+            "description": "Single-shot parallel root-cause explanation of a live measure: ranks top additive drivers (or period-over-period variance drivers when compare_filters is passed), refuses non-additive splits (by DAX, name, or sum-of-parts math), and diagnoses why a cell is blank.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "model": { "type": "string" },
                     "measure": { "type": "string" },
-                    "filters": { "type": "array", "items": { "type": "object" } },
+                    "filters": { "type": "array", "items": { "type": "object" }, "description": "Current period or slice filters (supports is, is_not, from, after, up_to, before, between)." },
+                    "compare_filters": { "type": "array", "items": { "type": "object" }, "description": "Optional baseline period filters to compute period-over-period variance drivers in one parallel call." },
                     "decompose_by": { "type": "string", "description": "Optional specific 'Table'[Column] to break down by." },
                     "top_k": { "type": "integer", "default": 5 }
                 },
@@ -186,9 +187,15 @@ async fn dispatch_tool(engine: &RouterEngine, name: &str, args: Value) -> Result
                 .map(serde_json::from_value)
                 .transpose()?
                 .unwrap_or_default();
+            let compare_filters: Vec<FilterSpec> = args
+                .get("compare_filters")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
             let top_k = args["top_k"].as_u64().unwrap_or(5) as usize;
             engine
-                .explain(model, measure, filters, args["decompose_by"].as_str(), top_k)
+                .explain(model, measure, filters, compare_filters, args["decompose_by"].as_str(), top_k)
                 .await
         }
         other => anyhow::bail!("Unknown tool: {other}"),

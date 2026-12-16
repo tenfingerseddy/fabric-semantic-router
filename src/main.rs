@@ -129,7 +129,7 @@ async fn main() -> Result<()> {
             top_k,
         }) => {
             let out = engine
-                .explain(&model, &measure, vec![], decompose_by.as_deref(), top_k)
+                .explain(&model, &measure, vec![], vec![], decompose_by.as_deref(), top_k)
                 .await?;
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
