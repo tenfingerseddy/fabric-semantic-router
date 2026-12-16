@@ -5,7 +5,7 @@ use crate::engine::{RouterEngine, SingleQuerySpec};
 use anyhow::Result;
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{header, HeaderMap, StatusCode},
     routing::{get, post},
     Json, Router,
 };
@@ -42,10 +42,25 @@ fn err_resp(e: anyhow::Error) -> (StatusCode, Json<Value>) {
     (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() })))
 }
 
+fn scoped_engine(eng: &RouterEngine, headers: &HeaderMap) -> RouterEngine {
+    if let Some(raw) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        let trimmed = raw.trim();
+        if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            let tok = trimmed[7..].trim();
+            if !tok.is_empty() {
+                return eng.with_bearer_token(tok);
+            }
+        }
+    }
+    eng.clone()
+}
+
 async fn http_discover(
     State(eng): State<RouterEngine>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let eng = scoped_engine(&eng, &headers);
     eng.discover(
         body["query"].as_str(),
         body["workspace"].as_str(),
@@ -58,8 +73,10 @@ async fn http_discover(
 
 async fn http_peek(
     State(eng): State<RouterEngine>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let eng = scoped_engine(&eng, &headers);
     let model = body["model"].as_str().unwrap_or("");
     let table = body["table"].as_str().unwrap_or("");
     let column = body["column"].as_str().unwrap_or("");
@@ -72,8 +89,10 @@ async fn http_peek(
 
 async fn http_query(
     State(eng): State<RouterEngine>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let eng = scoped_engine(&eng, &headers);
     let specs: Vec<SingleQuerySpec> = if let Some(arr) = body.get("queries") {
         serde_json::from_value(arr.clone()).map_err(|e| err_resp(e.into()))?
     } else {
@@ -84,8 +103,10 @@ async fn http_query(
 
 async fn http_explain(
     State(eng): State<RouterEngine>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let eng = scoped_engine(&eng, &headers);
     let model = body["model"].as_str().unwrap_or("");
     let measure = body["measure"].as_str().unwrap_or("");
     let filters: Vec<FilterSpec> = body
@@ -148,8 +169,10 @@ async fn http_ont_lineage(
 
 async fn http_ont_draft(
     State(eng): State<RouterEngine>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let eng = scoped_engine(&eng, &headers);
     eng.draft_ontology(body["refresh"].as_bool().unwrap_or(false))
         .await
         .map(Json)

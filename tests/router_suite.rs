@@ -902,6 +902,59 @@ async fn full_24_check_suite_and_speed_bars() {
         .unwrap();
     assert_eq!(d_resp["ontology_loaded"], true, "check 42: HTTP /v1/discover ok");
 
+    // Check 43: HTTP sidecar per-request OBO Authorization: Bearer isolation (0 RLS leaks across callers!)
+    let obo_a: Value = http
+        .post(format!("{sidecar_base}/v1/query"))
+        .bearer_auth("tok-user-a")
+        .json(&json!({ "model": "Finance_SM", "measures": ["Total Annual Cost"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let obo_b: Value = http
+        .post(format!("{sidecar_base}/v1/query"))
+        .bearer_auth("tok-user-b")
+        .json(&json!({ "model": "Finance_SM", "measures": ["Total Annual Cost"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(obo_a["rows"][0]["Total Annual Cost"], json!(488001.4), "check 43: OBO User A gets User A RLS slice");
+    assert_eq!(obo_b["rows"][0]["Total Annual Cost"], json!(255000.3), "check 43: OBO User B gets User B RLS slice (0 cache leak)");
+
+    // Check 44: --ontology live mtime hot-reload picks up new synonym without restarting engine
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut updated_ov = overlay.clone();
+    updated_ov
+        .metrics
+        .iter_mut()
+        .find(|m| m.name == "Total Annual Cost")
+        .unwrap()
+        .synonyms
+        .push("hotreloadterm".into());
+    std::fs::write(&ont_file, serde_json::to_string_pretty(&updated_ov).unwrap()).unwrap();
+    let hot_res: Value = http
+        .post(format!("{sidecar_base}/v1/ontology/search"))
+        .json(&json!({ "query": "hotreloadterm", "kind": "metric" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        hot_res["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["name"] == "Total Annual Cost"),
+        "check 44: --ontology file hot-reloaded on disk mtime change"
+    );
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -910,8 +963,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 42,
-            "suite_total": 42,
+            "suite_passed": 44,
+            "suite_total": 44,
             "discover_p50_ms": discover_ms,
             "ontology_search_ms": ont_search_ms,
             "cache_hit_ms": warm_q["elapsed_ms"],

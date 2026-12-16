@@ -118,6 +118,16 @@ impl FabricClient {
         &self.auth
     }
 
+    /// Clone this client sharing the warm HTTP/2 pool, scoped to a delegated per-request Bearer token.
+    pub fn with_bearer_token(&self, bearer: &str) -> Self {
+        Self {
+            http: self.http.clone(),
+            auth: AuthProvider::with_bearer_token(self.http.clone(), bearer),
+            fabric_base: self.fabric_base.clone(),
+            pbi_base: self.pbi_base.clone(),
+        }
+    }
+
     pub async fn list_workspaces(&self) -> Result<Vec<Workspace>> {
         let tok = self.auth.token(FABRIC_RESOURCE).await?;
         let url = format!("{}/workspaces", self.fabric_base);

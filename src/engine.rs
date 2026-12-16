@@ -97,6 +97,18 @@ impl RouterEngine {
         self
     }
 
+    /// Derive a lightweight per-request engine sharing the warm HTTP/2 pool, SQLite cache, and
+    /// hot-reloading ontology state, strictly scoped to the caller's delegated OBO Bearer token.
+    pub fn with_bearer_token(&self, bearer: &str) -> Self {
+        Self {
+            fabric: self.fabric.with_bearer_token(bearer),
+            cache: self.cache.clone(),
+            workspace_filter: self.workspace_filter.clone(),
+            ontology_path: self.ontology_path.clone(),
+            ontology_state: self.ontology_state.clone(),
+        }
+    }
+
     /// Load or hot-reload the Virtual Ontology overlay (or auto-draft in memory if no file is set),
     /// keeping SQLite FTS5 `ontology_fts` in sync for < 2 ms search.
     pub async fn current_ontology(&self, refresh: bool) -> Result<VirtualOntology> {

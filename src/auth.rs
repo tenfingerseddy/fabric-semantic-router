@@ -65,6 +65,15 @@ impl AuthProvider {
         }
     }
 
+    /// Create an auth provider scoped to a single delegated OBO Bearer token (e.g. from HTTP sidecar).
+    /// Extracts JWT `oid`/`upn`/`sub` when present so RLS cache keys stay strictly per-user.
+    pub fn with_bearer_token(http: Client, bearer: &str) -> Self {
+        let trimmed = bearer.trim();
+        let principal = jwt_claim_identity(trimmed)
+            .unwrap_or_else(|| format!("bearer:{}", sha256_hex(trimmed)));
+        Self::with_static_token(http, trimmed, &principal)
+    }
+
     pub async fn token(&self, resource: &str) -> Result<String> {
         let now = now_unix();
         {

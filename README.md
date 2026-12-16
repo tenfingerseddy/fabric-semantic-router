@@ -42,7 +42,7 @@ Auto-draft a schema-valid Virtual Ontology (`schemas/virtual-ontology.v1.schema.
 ./target/release/fabric-semantic-router --ontology ./ontology-out/ontology.v1.json export --format ossie > ontology.ossie.yaml
 ```
 
-Run as a local HTTP JSON sidecar (`/health`, `/v1/discover`, `/v1/peek`, `/v1/query`, `/v1/explain`, `/v1/ontology/*`) for external apps and agents:
+Run as a local HTTP JSON sidecar (`/health`, `/v1/discover`, `/v1/peek`, `/v1/query`, `/v1/explain`, `/v1/ontology/*`) for external apps and agents (optionally forwarding per-user `Authorization: Bearer <token>` OBO tokens with strict per-user RLS cache isolation):
 
 ```bash
 ./target/release/fabric-semantic-router --ontology ./ontology-out/ontology.v1.json --http 127.0.0.1:8787
@@ -82,7 +82,7 @@ Pass `["--workspace", "Finance Prod"]` in `args` to scope to one workspace.
 ## Run the Automated Verification Suite
 
 ```bash
-# Offline 42-check HTTP/2 mock suite + cold-boot & cache speed bars:
+# Offline 44-check HTTP/2 mock suite + cold-boot & cache speed bars:
 ./eval.sh
 
 # Include live Microsoft Fabric verification:
