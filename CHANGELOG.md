@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (v0.3.0 ready)
+## v0.3.0 (2026-12-17)
 
 - Published MIT JSON Schemas (`schemas/virtual-ontology.v1.schema.json` with 4 collections: `models`, `concepts`, `metrics`, `links`, plus companion `schemas/gaps.v1.schema.json`).
 - Added `discover --draft-ontology <dir>` to auto-draft schema-valid Virtual Ontology + Gap Queue files from live Fabric models while preserving human-`certified` edits and detecting `stale_binding` DAX drift.
