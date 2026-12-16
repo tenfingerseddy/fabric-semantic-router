@@ -47,6 +47,10 @@ pub fn tool_definitions() -> Value {
                     "measures": { "type": "array", "items": { "type": "string" } },
                     "group_by": { "type": "array", "items": { "type": "string" } },
                     "filters": { "type": "array", "items": { "type": "object" } },
+                    "cross_model_filter": {
+                        "type": "object",
+                        "description": "Optional cross-model key join or cyclic-safe multi-hop chain expansion (from_model, table, key_column, target_column, optional parent_column + start_id + max_hops) pushed via TREATAS."
+                    },
                     "top": { "type": "integer" },
                     "sort_by": { "type": "string" },
                     "descending": { "type": "boolean", "default": true },

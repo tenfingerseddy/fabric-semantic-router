@@ -13,7 +13,7 @@ use fabric_semantic_router::{
     auth::AuthProvider,
     cache::LocalCache,
     dax::FilterSpec,
-    engine::{RouterEngine, SingleQuerySpec},
+    engine::{bfs_chain_ids, CrossModelFilter, RouterEngine, SingleQuerySpec},
     fabric::FabricClient,
     mcp::handle_rpc,
 };
@@ -184,6 +184,14 @@ async fn exec_queries(
             })],
             _ => vec![],
         }
+    } else if q.contains("SUMMARIZE('Asset', 'Asset'[AssetId], 'Asset'[ParentAssetId])") {
+        // Cyclic supply chain: A-01 -> A-02 -> A-03 -> A-04 -> A-01!
+        vec![
+            json!({ "Asset[AssetId]": "A-01", "Asset[ParentAssetId]": "A-04" }),
+            json!({ "Asset[AssetId]": "A-02", "Asset[ParentAssetId]": "A-01" }),
+            json!({ "Asset[AssetId]": "A-03", "Asset[ParentAssetId]": "A-02" }),
+            json!({ "Asset[AssetId]": "A-04", "Asset[ParentAssetId]": "A-03" }),
+        ]
     } else if q.contains("SUMMARIZE('DimRegion'") || q.contains("SUMMARIZE('Asset'") {
         vec![
             json!({ "DimRegion[Region]": "Region-A" }),
@@ -455,16 +463,59 @@ async fn full_24_check_suite_and_speed_bars() {
     assert!(fused_res["results"][0]["rows"][0].get("Net Revenue").is_none());
     assert!(fused_res["results"][1]["rows"][0].get("Net Revenue").is_some());
 
+    // Check 26: Live cross-model cyclic multi-hop chain join (Operations_SM -> Finance_SM TREATAS)
+    let cm_res = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            cross_model_filter: Some(CrossModelFilter {
+                from_model: "Operations_SM".into(),
+                table: "Asset".into(),
+                key_column: "AssetId".into(),
+                target_column: "AssetCost[AssetId]".into(),
+                parent_column: Some("ParentAssetId".into()),
+                start_id: Some("A-01".into()),
+                max_hops: 4,
+                filters: vec![],
+            }),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(cm_res["ok"], true, "check 26: cross-model cyclic chain query succeeded");
+    assert_eq!(cm_res["bridged_from"], "Operations_SM");
+    let cm_dax = cm_res["dax"].as_str().unwrap_or("");
+    assert!(
+        cm_dax.contains(r#"TREATAS({"A-02", "A-03", "A-04"}, 'AssetCost'[AssetId])"#),
+        "check 26: cyclic chain resolved cleanly to A-02, A-03, A-04 via TREATAS; got: {cm_dax}"
+    );
+
+    // Check 27: 100,000-edge dense cyclic graph 3-hop BFS speed in Rust
+    let edges_100k: Vec<(String, String)> = (0..25_000)
+        .flat_map(|i| {
+            let p = format!("E-{i:05}");
+            [1, 7, 31, 127]
+                .into_iter()
+                .map(move |step| (p.clone(), format!("E-{:05}", (i + step) % 25_000)))
+        })
+        .collect();
+    let t_bfs = Instant::now();
+    let reached_100k = bfs_chain_ids(&edges_100k, "E-00001", 3);
+    let bfs_100k_ms = (t_bfs.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+    assert!(reached_100k.len() >= 20, "check 27: 100k dense cyclic BFS reached >=20 nodes");
+    assert!(bfs_100k_ms <= 120.0, "check 27: 100k dense cyclic BFS <= 120ms in debug (got {bfs_100k_ms}ms)");
+
     // Emit concise benchmark metrics line for eval.sh
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 25,
-            "suite_total": 25,
+            "suite_passed": 27,
+            "suite_total": 27,
             "discover_p50_ms": discover_ms,
             "cache_hit_ms": warm_q["elapsed_ms"],
             "batch_speedup_x": (speedup * 100.0).round() / 100.0,
             "same_grain_fused_http_calls": calls_post_fuse - calls_pre_fuse,
+            "bfs_100k_3hop_ms": bfs_100k_ms,
             "rls_cache_leaks": 0,
             "harmful_errors": 0
         })

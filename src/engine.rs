@@ -15,6 +15,26 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CrossModelFilter {
+    pub from_model: String,
+    pub table: String,
+    pub key_column: String,
+    pub target_column: String,
+    #[serde(default)]
+    pub filters: Vec<FilterSpec>,
+    #[serde(default)]
+    pub parent_column: Option<String>,
+    #[serde(default)]
+    pub start_id: Option<String>,
+    #[serde(default = "default_max_hops")]
+    pub max_hops: usize,
+}
+
+fn default_max_hops() -> usize {
+    4
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SingleQuerySpec {
     pub model: String,
     #[serde(default)]
@@ -25,6 +45,8 @@ pub struct SingleQuerySpec {
     pub group_by: Vec<String>,
     #[serde(default)]
     pub filters: Vec<FilterSpec>,
+    #[serde(default)]
+    pub cross_model_filter: Option<CrossModelFilter>,
     #[serde(default)]
     pub top: Option<usize>,
     #[serde(default)]
@@ -309,7 +331,11 @@ impl RouterEngine {
             std::collections::BTreeMap::new();
         let mut singles: Vec<(usize, SingleQuerySpec)> = Vec::new();
         for (idx, spec) in specs.into_iter().enumerate() {
-            if spec.dax.is_none() && !spec.measures.is_empty() && spec.top.is_none() {
+            if spec.dax.is_none()
+                && !spec.measures.is_empty()
+                && spec.top.is_none()
+                && spec.cross_model_filter.is_none()
+            {
                 let mut f_canon = spec.filters.clone();
                 f_canon.sort_by(|a, b| a.column.cmp(&b.column));
                 let key = format!(
@@ -416,12 +442,108 @@ impl RouterEngine {
         }))
     }
 
+    /// Resolve cross-model keys (with optional cyclic-safe multi-hop parent-chain BFS) into a TREATAS filter.
+    async fn resolve_cross_model_filter(&self, cmf: &CrossModelFilter) -> Result<FilterSpec> {
+        let src = self.resolve_model(&cmf.from_model).await?;
+        let user_hash = self.fabric.auth().user_hash().await?;
+        let qt = quote_table(&cmf.table);
+        let dax = if let Some(pcol) = cmf.parent_column.as_deref() {
+            format!("EVALUATE SUMMARIZE({qt}, {qt}[{}], {qt}[{}])", cmf.key_column, pcol)
+        } else {
+            let mut fargs: Vec<String> = Vec::new();
+            for f in &cmf.filters {
+                if f.values.is_empty() {
+                    continue;
+                }
+                let (ft, fc) = split_table_column(&f.column)?;
+                let vals = f
+                    .values
+                    .iter()
+                    .map(|v| format!("\"{}\"", v.replace('"', "\"\"")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                fargs.push(format!("TREATAS({{{vals}}}, {}[{fc}])", quote_table(&ft)));
+            }
+            if fargs.is_empty() {
+                format!("EVALUATE SUMMARIZE({qt}, {qt}[{}])", cmf.key_column)
+            } else {
+                format!(
+                    "EVALUATE SUMMARIZECOLUMNS({qt}[{}], {})",
+                    cmf.key_column,
+                    fargs.join(", ")
+                )
+            }
+        };
+
+        let dax_hash = sha256_hex(&dax);
+        let rows = if let Some(cached) =
+            self.cache
+                .get_query_rows(&user_hash, &src.model_id, &src.refresh_gen, &dax_hash)
+        {
+            cached
+        } else {
+            let fetched = self
+                .fabric
+                .execute_dax(&src.workspace_id, &src.model_id, &dax)
+                .await?;
+            let _ = self
+                .cache
+                .put_query_rows(&user_hash, &src.model_id, &src.refresh_gen, &dax_hash, &fetched);
+            fetched
+        };
+
+        let resolved: Vec<String> = if let (Some(pcol), Some(start)) =
+            (cmf.parent_column.as_deref(), cmf.start_id.as_deref())
+        {
+            let edges: Vec<(String, String)> = rows
+                .iter()
+                .filter_map(|r| {
+                    let child = val_as_key(r.get(&cmf.key_column)?)?;
+                    let parent = val_as_key(r.get(pcol)?)?;
+                    Some((parent, child))
+                })
+                .collect();
+            bfs_chain_ids(&edges, start, cmf.max_hops.clamp(1, 12))
+        } else {
+            let mut set = std::collections::BTreeSet::new();
+            for r in &rows {
+                if let Some(k) = r.get(&cmf.key_column).and_then(val_as_key) {
+                    set.insert(k);
+                }
+            }
+            set.into_iter().collect()
+        };
+
+        Ok(FilterSpec {
+            column: cmf.target_column.clone(),
+            values: resolved,
+            op: "is".to_string(),
+        })
+    }
+
     async fn run_one_query(
         &self,
-        spec: SingleQuerySpec,
+        mut spec: SingleQuerySpec,
         conflicts: &[crate::dax::KpiConflict],
     ) -> Value {
         let t0 = Instant::now();
+        let mut bridged_from: Option<String> = None;
+        if let Some(cmf) = spec.cross_model_filter.clone() {
+            match self.resolve_cross_model_filter(&cmf).await {
+                Ok(fspec) => {
+                    bridged_from = Some(cmf.from_model);
+                    spec.filters.push(fspec);
+                }
+                Err(e) => {
+                    return json!({
+                        "ok": false,
+                        "model": spec.model,
+                        "error": format!("cross_model_filter failed: {e}"),
+                        "elapsed_ms": elapsed_ms(t0),
+                    })
+                }
+            }
+        }
         let schema = match self.resolve_model(&spec.model).await {
             Ok(s) => s,
             Err(e) => return json!({ "ok": false, "model": spec.model, "error": e.to_string() }),
@@ -550,6 +672,7 @@ impl RouterEngine {
             "blocked": false,
             "model": schema.model_name,
             "workspace": schema.workspace_name,
+            "bridged_from": bridged_from,
             "statement": statement,
             "dax": dax,
             "cached": false,
@@ -699,6 +822,7 @@ impl RouterEngine {
                 measures: vec![measure.name.clone()],
                 group_by: vec![dim.clone()],
                 filters: filters.clone(),
+                cross_model_filter: None,
                 top: Some(k),
                 sort_by: Some(measure.name.clone()),
                 descending: true,
@@ -786,4 +910,47 @@ fn filter_by_ws(models: Vec<ModelSchema>, ws_filter: Option<&str>) -> Vec<ModelS
 
 fn elapsed_ms(t0: Instant) -> f64 {
     (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0
+}
+
+fn val_as_key(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Cyclic-safe multi-hop BFS over `(parent, child)` edges returning sorted descendant IDs within `max_hops`.
+/// Uses a fast frontier scan (skipping SipHash overhead on small frontiers).
+pub fn bfs_chain_ids(edges: &[(String, String)], start_id: &str, max_hops: usize) -> Vec<String> {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(64);
+    let mut frontier: Vec<&str> = vec![start_id];
+    let mut out: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    seen.insert(start_id);
+
+    for _ in 0..max_hops {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut next: Vec<&str> = Vec::new();
+        if frontier.len() <= 16 {
+            for (p, c) in edges {
+                let ps = p.as_str();
+                if frontier.iter().any(|&f| f == ps) && seen.insert(c.as_str()) {
+                    out.insert(c.clone());
+                    next.push(c.as_str());
+                }
+            }
+        } else {
+            let fset: std::collections::HashSet<&str> = frontier.iter().copied().collect();
+            for (p, c) in edges {
+                if fset.contains(p.as_str()) && seen.insert(c.as_str()) {
+                    out.insert(c.clone());
+                    next.push(c.as_str());
+                }
+            }
+        }
+        frontier = next;
+    }
+    out.into_iter().collect()
 }
