@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.0 (2026-12-18)
 
 - Upgraded `explain` blank-cell diagnosis to run parallel leave-one-out filter probes (unfiltered baseline + drop-each-filter concurrently) so agents get the exact `culprit_filters` and restored value instead of a generic hint.
 - Added `semi_additive_time` enforcement across `explain` (blocking time-axis driver shares while allowing entity breakdowns and excluding time columns from auto-candidates) and `query` (warning when grouping a `semi_additive_time` measure across a time column).
