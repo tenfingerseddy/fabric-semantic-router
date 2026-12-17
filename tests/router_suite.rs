@@ -14,7 +14,7 @@ use fabric_semantic_router::{
     cache::LocalCache,
     dax::{build_structured_dax, detect_kpi_conflicts, validate_readonly_dax, FilterSpec},
     engine::{bfs_chain_ids, CrossModelFilter, RouterEngine, SingleQuerySpec},
-    fabric::{FabricClient, MeasureMeta, ModelSchema},
+    fabric::{extract_pbi_error_message, FabricClient, MeasureMeta, ModelSchema},
     http::build_router,
     mcp::handle_rpc,
     ontology::{
@@ -1100,6 +1100,133 @@ async fn full_24_check_suite_and_speed_bars() {
     assert_eq!(confs.len(), 1, "check 48: 1 conflict detected");
     assert_eq!(confs[0].measure_name, "Gross Margin", "check 48: exact measure name preserved (not Alpha Total)");
 
+    // Checks 49-52: Fabric REST pagination (continuationUri), 429/503 Retry-After recovery,
+    // and clean Power BI nested pbi.error extraction
+    let retry_hits = Arc::new(AtomicUsize::new(0));
+    let retry_hits_srv = retry_hits.clone();
+    let res_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let res_addr = res_listener.local_addr().unwrap();
+    let res_base = format!("http://{res_addr}");
+    let res_base_srv = res_base.clone();
+    let res_app = Router::new()
+        .route(
+            "/v1/workspaces",
+            get({
+                let b = res_base_srv.clone();
+                move |axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| {
+                    let b = b.clone();
+                    async move {
+                        if q.get("page").map(String::as_str) == Some("2") {
+                            Json(json!({ "value": [{ "id": "ws-2", "displayName": "Page Two WS" }] }))
+                        } else {
+                            Json(json!({
+                                "value": [{ "id": "ws-1", "displayName": "Page One WS" }],
+                                "continuationUri": format!("{b}/v1/workspaces?page=2")
+                            }))
+                        }
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/workspaces/:ws/semanticModels",
+            get(
+                |axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                    if q.get("continuationToken").map(String::as_str) == Some("tok2") {
+                        Json(json!({ "value": [{ "id": "m-2", "displayName": "Model Two" }] }))
+                    } else {
+                        Json(json!({
+                            "value": [{ "id": "m-1", "displayName": "Model One" }],
+                            "continuationToken": "tok2"
+                        }))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v1.0/myorg/groups/:ws/datasets/:ds/executeQueries",
+            post({
+                move |Json(body): Json<Value>| {
+                    let hits = retry_hits_srv.clone();
+                    async move {
+                        let q = body["queries"][0]["query"].as_str().unwrap_or("");
+                        if q.contains("TRIGGER_BAD_DAX") {
+                            return (
+                                axum::http::StatusCode::BAD_REQUEST,
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                json!({
+                                    "error": {
+                                        "code": "DatasetExecuteQueriesError",
+                                        "pbi.error": {
+                                            "code": "DatasetExecuteQueriesError",
+                                            "details": [{
+                                                "code": "DetailsMessage",
+                                                "detail": { "type": 1, "value": "Cannot find name '[NoSuchMeasure]'." }
+                                            }]
+                                        }
+                                    }
+                                })
+                                .to_string(),
+                            );
+                        }
+                        let n = hits.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            return (
+                                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                                [(axum::http::header::RETRY_AFTER, "0")],
+                                "throttled".to_string(),
+                            );
+                        }
+                        if n == 1 {
+                            return (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                [(axum::http::header::RETRY_AFTER, "0")],
+                                "busy".to_string(),
+                            );
+                        }
+                        (
+                            axum::http::StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            json!({ "results": [{ "tables": [{ "rows": [{ "[OK]": 42 }] }] }] }).to_string(),
+                        )
+                    }
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(res_listener, res_app).await.unwrap();
+    });
+
+    let fab_res = FabricClient::with_bases(
+        http.clone(),
+        AuthProvider::with_static_token(http.clone(), "tok-res", "res@contoso.com"),
+        &format!("{res_base}/v1"),
+        &format!("{res_base}/v1.0/myorg"),
+    );
+    let paged_ws = fab_res.list_workspaces().await.unwrap();
+    assert_eq!(paged_ws.len(), 2, "check 49: list_workspaces follows continuationUri across 2 pages");
+    let paged_ms = fab_res.list_semantic_models(&paged_ws[0]).await.unwrap();
+    assert_eq!(paged_ms.len(), 2, "check 49: list_semantic_models follows continuationToken across 2 pages");
+
+    let recovered = fab_res.execute_dax("ws-1", "m-1", "EVALUATE ROW(\"OK\", 42)").await.unwrap();
+    assert_eq!(recovered[0]["OK"], json!(42), "check 50: execute_dax recovered from 429 + 503 via retry");
+    assert_eq!(retry_hits.load(Ordering::SeqCst), 3, "check 50: took 3 attempts (429 -> 503 -> 200)");
+
+    let clean_msg = extract_pbi_error_message(
+        r#"{"error":{"code":"DatasetExecuteQueriesError","pbi.error":{"details":[{"detail":{"value":"Column 'Foo'[Bar] not found."}}]}}}"#,
+    );
+    assert_eq!(clean_msg, "Column 'Foo'[Bar] not found.", "check 51: extract_pbi_error_message unwraps pbi.error detail");
+
+    let dax_err = fab_res
+        .execute_dax("ws-1", "m-1", "EVALUATE ROW(\"x\", [TRIGGER_BAD_DAX])")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        dax_err.contains("Cannot find name '[NoSuchMeasure]'") && !dax_err.contains("DatasetExecuteQueriesError"),
+        "check 52: execute_dax surfaces concise Power BI error without noisy JSON wrapper (got: {dax_err})"
+    );
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -1108,8 +1235,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 48,
-            "suite_total": 48,
+            "suite_passed": 52,
+            "suite_total": 52,
             "discover_p50_ms": discover_ms,
             "ontology_search_ms": ont_search_ms,
             "cache_hit_ms": warm_q["elapsed_ms"],

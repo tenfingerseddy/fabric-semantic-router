@@ -2,10 +2,13 @@
 
 ## Unreleased
 
+- Added Fabric REST pagination (`continuationUri` and `continuationToken`) in `list_workspaces` and `list_semantic_models` so large tenants with 100+ workspaces or models never truncate silently.
+- Added bounded `429`/`502`/`503`/`504` retry with `Retry-After` backoff across Fabric workspace/model discovery and Power BI `executeQueries` so capacity throttling does not break concurrent bursts.
+- Added clean Power BI `pbi.error` detail extraction so DAX errors return concise, actionable text instead of raw nested JSON envelopes.
 - Hardened `validate_readonly_dax` to block whitespace-padded `SUM( [Ratio] )` and `SUMX(..., [Ratio])` on non-additive measures, and fixed `detect_kpi_conflicts` to preserve each conflicting measure's exact original name.
 - Added native text filter operators `contains` (`CONTAINSSTRING`) and `starts_with` (`LEFT(..., LEN(...))`) in `query` and `explain`, with strict operator validation so filter typos fail cleanly instead of silently running `TREATAS`.
 - Added unambiguous certified Virtual Ontology metric synonym auto-resolution inside `query` (with `resolved_measures` receipts) and `explain`.
-- Expanded automated release verification suite to `48 / 48` checks (`0` clippy warnings).
+- Expanded automated release verification suite to `52 / 52` checks (`0` clippy warnings).
 
 ## v0.3.0 (2026-12-17)
 

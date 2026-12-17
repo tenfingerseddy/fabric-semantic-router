@@ -128,60 +128,103 @@ impl FabricClient {
         }
     }
 
+    /// Execute a Fabric/Power BI HTTP request with bounded retry on transient 429/502/503/504,
+    /// honoring `Retry-After` (capped cleanly) so capacity throttling does not break agent bursts.
+    async fn send_with_retry<F>(&self, mut make_req: F) -> Result<reqwest::Response>
+    where
+        F: FnMut() -> reqwest::RequestBuilder,
+    {
+        const MAX_ATTEMPTS: usize = 3;
+        let mut last_resp = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            let resp = make_req().send().await?;
+            let code = resp.status().as_u16();
+            let retryable = matches!(code, 429 | 502 | 503 | 504);
+            if !retryable || attempt + 1 == MAX_ATTEMPTS {
+                return Ok(resp);
+            }
+            let wait_ms = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|secs| secs.min(5) * 1000)
+                .unwrap_or_else(|| if attempt == 0 { 60 } else { 180 });
+            last_resp = Some(resp);
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        }
+        Ok(last_resp.unwrap())
+    }
+
     pub async fn list_workspaces(&self) -> Result<Vec<Workspace>> {
         let tok = self.auth.token(FABRIC_RESOURCE).await?;
-        let url = format!("{}/workspaces", self.fabric_base);
-        let resp = self.http.get(&url).bearer_auth(&tok).send().await?;
-        if !resp.status().is_success() {
-            bail!(
-                "GET workspaces failed ({}): {}",
-                resp.status(),
-                resp.text().await.unwrap_or_default()
-            );
+        let mut next_url = Some(format!("{}/workspaces", self.fabric_base));
+        let mut out = Vec::new();
+        for _ in 0..50 {
+            let Some(url) = next_url.take() else { break };
+            let resp = self
+                .send_with_retry(|| self.http.get(&url).bearer_auth(&tok))
+                .await?;
+            if !resp.status().is_success() {
+                bail!(
+                    "GET workspaces failed ({}): {}",
+                    resp.status(),
+                    resp.text().await.unwrap_or_default()
+                );
+            }
+            let v: Value = resp.json().await?;
+            let items = v["value"].as_array().cloned().unwrap_or_default();
+            for w in items {
+                if let (Some(id), Some(name)) = (
+                    w["id"].as_str(),
+                    w["displayName"].as_str().or_else(|| w["name"].as_str()),
+                ) {
+                    out.push(Workspace {
+                        id: id.to_string(),
+                        display_name: name.to_string(),
+                    });
+                }
+            }
+            next_url = next_continuation_url(&v, &format!("{}/workspaces", self.fabric_base));
         }
-        let v: Value = resp.json().await?;
-        let items = v["value"].as_array().cloned().unwrap_or_default();
-        Ok(items
-            .into_iter()
-            .filter_map(|w| {
-                Some(Workspace {
-                    id: w["id"].as_str()?.to_string(),
-                    display_name: w["displayName"]
-                        .as_str()
-                        .or_else(|| w["name"].as_str())?
-                        .to_string(),
-                })
-            })
-            .collect())
+        Ok(out)
     }
 
     pub async fn list_semantic_models(&self, ws: &Workspace) -> Result<Vec<SemanticModelRef>> {
         let tok = self.auth.token(FABRIC_RESOURCE).await?;
-        let url = format!("{}/workspaces/{}/semanticModels", self.fabric_base, ws.id);
-        let resp = self.http.get(&url).bearer_auth(&tok).send().await?;
-        if !resp.status().is_success() {
-            bail!(
-                "GET semanticModels for '{}' failed ({})",
-                ws.display_name,
-                resp.status()
-            );
+        let base_url = format!("{}/workspaces/{}/semanticModels", self.fabric_base, ws.id);
+        let mut next_url = Some(base_url.clone());
+        let mut out = Vec::new();
+        for _ in 0..50 {
+            let Some(url) = next_url.take() else { break };
+            let resp = self
+                .send_with_retry(|| self.http.get(&url).bearer_auth(&tok))
+                .await?;
+            if !resp.status().is_success() {
+                bail!(
+                    "GET semanticModels for '{}' failed ({})",
+                    ws.display_name,
+                    resp.status()
+                );
+            }
+            let v: Value = resp.json().await?;
+            let items = v["value"].as_array().cloned().unwrap_or_default();
+            for m in items {
+                if let (Some(id), Some(name)) = (
+                    m["id"].as_str(),
+                    m["displayName"].as_str().or_else(|| m["name"].as_str()),
+                ) {
+                    out.push(SemanticModelRef {
+                        id: id.to_string(),
+                        display_name: name.to_string(),
+                        workspace_id: ws.id.clone(),
+                        workspace_name: ws.display_name.clone(),
+                    });
+                }
+            }
+            next_url = next_continuation_url(&v, &base_url);
         }
-        let v: Value = resp.json().await?;
-        let items = v["value"].as_array().cloned().unwrap_or_default();
-        Ok(items
-            .into_iter()
-            .filter_map(|m| {
-                Some(SemanticModelRef {
-                    id: m["id"].as_str()?.to_string(),
-                    display_name: m["displayName"]
-                        .as_str()
-                        .or_else(|| m["name"].as_str())?
-                        .to_string(),
-                    workspace_id: ws.id.clone(),
-                    workspace_name: ws.display_name.clone(),
-                })
-            })
-            .collect())
+        Ok(out)
     }
 
     pub async fn get_refresh_generation(&self, ws_id: &str, model_id: &str) -> String {
@@ -231,17 +274,14 @@ impl FabricClient {
             "serializerSettings": { "includeNulls": true }
         });
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&tok)
-            .json(&body)
-            .send()
+            .send_with_retry(|| self.http.post(&url).bearer_auth(&tok).json(&body))
             .await
             .context("Power BI executeQueries request failed")?;
         if !resp.status().is_success() {
             let status = resp.status();
             let err_text = resp.text().await.unwrap_or_default();
-            bail!("executeQueries failed (HTTP {status}): {err_text}");
+            let clean = extract_pbi_error_message(&err_text);
+            bail!("executeQueries failed (HTTP {status}): {clean}");
         }
         let payload: Value = resp.json().await?;
         if let Some(err) = payload
@@ -384,6 +424,47 @@ fn str_field(row: &Map<String, Value>, keys: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+fn next_continuation_url(v: &Value, base_url: &str) -> Option<String> {
+    if let Some(uri) = v["continuationUri"].as_str().filter(|s| !s.trim().is_empty()) {
+        return Some(uri.to_string());
+    }
+    if let Some(tok) = v["continuationToken"].as_str().filter(|s| !s.trim().is_empty()) {
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        return Some(format!("{base_url}{sep}continuationToken={tok}"));
+    }
+    None
+}
+
+/// Extract a crisp human-readable error from Power BI's nested `pbi.error` JSON envelope.
+pub fn extract_pbi_error_message(raw: &str) -> String {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return raw.trim().chars().take(400).collect();
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(details) = v.pointer("/error/pbi.error/details").and_then(|d| d.as_array()) {
+        for item in details {
+            if let Some(val) = item.pointer("/detail/value").and_then(|x| x.as_str()) {
+                let t = val.trim();
+                if !t.is_empty() && !parts.iter().any(|p| p == t) {
+                    parts.push(t.to_string());
+                }
+            }
+        }
+    }
+    if !parts.is_empty() {
+        return parts.join(" | ");
+    }
+    if let Some(msg) = v
+        .pointer("/error/message")
+        .or_else(|| v.pointer("/error/pbi.error/code"))
+        .or_else(|| v.pointer("/message"))
+        .and_then(|x| x.as_str())
+    {
+        return msg.trim().to_string();
+    }
+    raw.trim().chars().take(400).collect()
 }
 
 fn bool_field(row: &Map<String, Value>, keys: &[&str]) -> bool {
