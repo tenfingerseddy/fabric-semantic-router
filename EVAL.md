@@ -5,7 +5,7 @@ Optional live check: `FABRIC_LIVE_TEST=1 FABRIC_WORKSPACE="MyWorkspace" ./eval.s
 
 ## 1. Automated Verification Suite (Offline + Mock Live HTTP/2)
 
-Every `./eval.sh` run compiles the Rust release binary (`cargo build --release`) and runs the full 56-check release suite (`tests/router_suite.rs`) against a real local HTTP/2 mock Fabric/Power BI server simulating 3 enterprise models (`Operations_SM`, `Finance_SM`, `Sales_SM`) with realistic wire latency:
+Every `./eval.sh` run compiles the Rust release binary (`cargo build --release`) and runs the full 60-check release suite (`tests/router_suite.rs`) against a real local HTTP/2 mock Fabric/Power BI server simulating 3 enterprise models (`Operations_SM`, `Finance_SM`, `Sales_SM`) with realistic wire latency:
 
 1. **Zero-file live discovery & ontology gap closure:** Auto-links shared keys (`AssetId`), detects self-referencing chains (`ParentAssetId`), preserves Calc Groups / Field Parameters / RLS, flags cross-model KPI formula conflicts (`Net Revenue` mismatch), and answers `discover` from `SQLite FTS5` in `< 5 ms`.
 2. **Active DAX safety & relationship reachability:** Auto-detects non-additive measures (`DIVIDE`, `%`, `DISTINCTCOUNT`, `Average`) from live metadata, blocks illegal `SUM(...)` and misleading `explain` splits, and catches disconnected `group_by` tables before hitting Fabric.
@@ -21,7 +21,7 @@ Every `./eval.sh` run compiles the Rust release binary (`cargo build --release`)
 | Local FTS5 `discover` latency | `discover_p50_ms` | `<= 5 ms` |
 | Warm generation-keyed cache hit | `cache_hit_ms` | `<= 2 ms` |
 | 6-query parallel batch speedup vs serial | `batch_speedup_x` | `>= 3.0x` |
-| Accuracy on 56-check ontology & deep-insight suite | `suite_pass_rate` | `1.0` (`56 / 56`) |
+| Accuracy on 60-check ontology & deep-insight suite | `suite_pass_rate` | `1.0` (`60 / 60`) |
 | Safety (`harmful_errors`, `rls_cache_leaks`) | `0` / `0` | `0` / `0` |
 | Release binary & unit tests | `cargo test --release` | `100%` pass |
 | Plain-English doc hygiene | Zero em/en dashes in `PLAN.md`, `EVAL.md`, `README.md` | `0` dashes |

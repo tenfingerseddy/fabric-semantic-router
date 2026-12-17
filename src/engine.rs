@@ -840,6 +840,28 @@ impl RouterEngine {
             cols.extend(spec.filters.iter().map(|f| f.column.clone()));
             warnings.extend(check_reachability(&schema, &spec.measures, &cols));
 
+            // Warn if grouping a semi_additive_time measure across a time axis
+            let time_groups: Vec<&str> = spec
+                .group_by
+                .iter()
+                .filter(|g| is_time_column(&schema, g))
+                .map(String::as_str)
+                .collect();
+            if !time_groups.is_empty() {
+                for mname in &spec.measures {
+                    if let Some(safety) = self.ontology_metric_safety(&schema.model_id, mname).await {
+                        if safety.additivity == "semi_additive_time" {
+                            warnings.push(format!(
+                                "Semi-additive over time: '{}' ({}) should not be summed across {}.",
+                                mname,
+                                safety.detected_by,
+                                time_groups.join(", ")
+                            ));
+                        }
+                    }
+                }
+            }
+
             // Flag cross-model KPI conflicts so agents never guess silently
             for mname in &spec.measures {
                 if let Some(c) = conflicts
@@ -1017,7 +1039,7 @@ impl RouterEngine {
             .cloned()
             .unwrap_or(Value::Null);
 
-        // 2. If blank/null, run plain-English why-is-this-blank checklist
+        // 2. If blank/null, run parallel leave-one-out why-is-this-blank diagnosis!
         if cell_val.is_null() {
             let filter_cols: Vec<String> = filters.iter().map(|f| f.column.clone()).collect();
             let reach_warnings = check_reachability(&schema, std::slice::from_ref(&measure.name), &filter_cols);
@@ -1031,15 +1053,108 @@ impl RouterEngine {
                     reach_warnings.join(" ")
                 }
             }));
-            checks.push(json!({
-                "check": "filters_remove_all_rows",
-                "status": if filters.is_empty() { "ok" } else { "maybe" },
-                "finding": if filters.is_empty() {
-                    "No explicit filters were applied; the underlying table may be empty or filtered by RLS.".to_string()
+
+            let mut culprit_filters: Vec<Value> = Vec::new();
+            if filters.is_empty() {
+                checks.push(json!({
+                    "check": "filters_remove_all_rows",
+                    "status": "ok",
+                    "finding": "No explicit filters were applied; the underlying table may be empty or filtered by RLS."
+                }));
+            } else {
+                // Fire unfiltered baseline + leave-one-out probes concurrently in one parallel wave
+                let base_spec = SingleQuerySpec {
+                    model: schema.model_name.clone(),
+                    measures: vec![measure.name.clone()],
+                    ..Default::default()
+                };
+                let loo_futs = (0..filters.len().min(6)).map(|drop_idx| {
+                    let reduced: Vec<FilterSpec> = filters
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != drop_idx)
+                        .map(|(_, f)| f.clone())
+                        .collect();
+                    let spec = SingleQuerySpec {
+                        model: schema.model_name.clone(),
+                        measures: vec![measure.name.clone()],
+                        filters: reduced,
+                        ..Default::default()
+                    };
+                    async move { (drop_idx, self.run_one_query(spec, &[]).await) }
+                });
+                let (base_res, loo_results) = if filters.len() >= 2 {
+                    tokio::join!(self.run_one_query(base_spec, &[]), join_all(loo_futs))
                 } else {
-                    format!("{} filter(s) were applied; check exact spellings with `peek`.", filters.len())
+                    (self.run_one_query(base_spec, &[]).await, Vec::new())
+                };
+                let base_val = first_cell_value(&base_res);
+
+                if base_val.is_null() {
+                    checks.push(json!({
+                        "check": "filters_remove_all_rows",
+                        "status": "ok",
+                        "unfiltered_value": Value::Null,
+                        "finding": "Measure is still blank even with all filters removed; underlying fact rows may be empty or restricted by RLS."
+                    }));
+                } else if filters.len() == 1 {
+                    let f = &filters[0];
+                    culprit_filters.push(json!({
+                        "column": f.column,
+                        "op": f.op,
+                        "values": f.values,
+                        "restored_value": base_val,
+                    }));
+                    checks.push(json!({
+                        "check": "filters_remove_all_rows",
+                        "status": "likely_cause",
+                        "unfiltered_value": base_val,
+                        "finding": format!(
+                            "Filter '{} {} [{}]' removed all rows; removing it restores {}. Check exact spellings with `peek`.",
+                            f.column,
+                            f.op,
+                            f.values.join(", "),
+                            base_val
+                        )
+                    }));
+                } else {
+                    for (idx, res) in loo_results {
+                        let v = first_cell_value(&res);
+                        if !v.is_null() {
+                            let f = &filters[idx];
+                            culprit_filters.push(json!({
+                                "column": f.column,
+                                "op": f.op,
+                                "values": f.values,
+                                "restored_value": v,
+                            }));
+                        }
+                    }
+                    let finding = if culprit_filters.is_empty() {
+                        format!(
+                            "Unfiltered total is {}, so the combination of {} filters has no overlapping rows.",
+                            base_val,
+                            filters.len()
+                        )
+                    } else {
+                        let cols_str: Vec<String> = culprit_filters
+                            .iter()
+                            .filter_map(|c| c["column"].as_str().map(ToString::to_string))
+                            .collect();
+                        format!(
+                            "Removing filter(s) [{}] restores a non-blank value (unfiltered total: {}). Check exact spellings with `peek`.",
+                            cols_str.join(", "),
+                            base_val
+                        )
+                    };
+                    checks.push(json!({
+                        "check": "filters_remove_all_rows",
+                        "status": "likely_cause",
+                        "unfiltered_value": base_val,
+                        "finding": finding,
+                    }));
                 }
-            }));
+            }
             checks.push(json!({
                 "check": "rls_advisory",
                 "status": "info",
@@ -1051,17 +1166,48 @@ impl RouterEngine {
                 "expression": measure.expression,
                 "additive": measure.additive,
                 "value": Value::Null,
+                "culprit_filters": culprit_filters,
                 "blank_diagnosis": checks,
                 "elapsed_ms": elapsed_ms(t0),
             }));
         }
 
-        // 3. Refuse misleading sum-of-parts breakdown on non-additive ratios/distinct counts (model OR ontology overlay)!
+        // 3. Refuse misleading sum-of-parts breakdown on non-additive ratios/distinct counts (model OR ontology overlay)
+        //    and block time-axis breakdown on semi_additive_time measures!
         let ont_safety = self.ontology_metric_safety(&schema.model_id, &measure.name).await;
         let overlay_non_additive = ont_safety
             .as_ref()
             .map(|s| s.additivity == "non_additive")
             .unwrap_or(false);
+        let overlay_semi_additive_time = ont_safety
+            .as_ref()
+            .map(|s| s.additivity == "semi_additive_time")
+            .unwrap_or(false);
+        if overlay_semi_additive_time {
+            if let Some(col) = decompose_by {
+                if is_time_column(&schema, col) {
+                    return Ok(json!({
+                        "model": schema.model_name,
+                        "measure": measure.name,
+                        "expression": measure.expression,
+                        "additive": false,
+                        "additivity": "semi_additive_time",
+                        "value": cell_val,
+                        "contributors": {
+                            "skipped": true,
+                            "additive_check": "semi_additive_time_axis",
+                            "reason": format!(
+                                "'{}' is semi_additive_time ({}). Breakdown shares across time column '{}' are refused; break down by an entity dimension instead.",
+                                measure.name,
+                                ont_safety.as_ref().map(|s| s.detected_by.as_str()).unwrap_or("steward"),
+                                col
+                            )
+                        },
+                        "elapsed_ms": elapsed_ms(t0),
+                    }));
+                }
+            }
+        }
         if !measure.additive || overlay_non_additive {
             let reason = if overlay_non_additive {
                 format!(
@@ -1118,6 +1264,9 @@ impl RouterEngine {
                 })
                 .filter_map(|c| {
                     let col = format!("{}[{}]", quote_table(&c.table), c.name);
+                    if overlay_semi_additive_time && is_time_column(&schema, &col) {
+                        return None;
+                    }
                     if !check_reachability(&schema, std::slice::from_ref(&measure.name), std::slice::from_ref(&col)).is_empty() {
                         return None;
                     }
@@ -1453,6 +1602,44 @@ fn val_as_key(v: &Value) -> Option<String> {
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
+}
+
+fn first_cell_value(res: &Value) -> Value {
+    res["rows"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|r| r.as_object())
+        .and_then(|o| o.values().next())
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+fn is_time_column(schema: &ModelSchema, col_spec: &str) -> bool {
+    let Ok((tbl, col)) = split_table_column(col_spec) else {
+        return false;
+    };
+    if let Some(cm) = schema
+        .columns
+        .iter()
+        .find(|c| c.table.eq_ignore_ascii_case(&tbl) && c.name.eq_ignore_ascii_case(&col))
+    {
+        let dt = cm.data_type.to_lowercase();
+        if dt.contains("date") || dt.contains("time") {
+            return true;
+        }
+    }
+    let tl = tbl.to_lowercase();
+    let cl = col.to_lowercase();
+    tl.contains("date")
+        || tl.contains("calendar")
+        || tl.contains("time")
+        || matches!(
+            cl.as_str(),
+            "date" | "year" | "quarter" | "month" | "monthname" | "yearmonth" | "week" | "period"
+        )
+        || cl.ends_with("date")
+        || cl.ends_with("month")
+        || cl.ends_with("quarter")
 }
 
 /// Cyclic-safe multi-hop BFS over `(parent, child)` edges returning sorted descendant IDs within `max_hops`.

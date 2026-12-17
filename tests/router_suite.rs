@@ -1365,6 +1365,123 @@ async fn full_24_check_suite_and_speed_bars() {
         "check 56: fused slot 0 still isolates slot 1's 'Net Revenue'"
     );
 
+    // Check 57: Single-filter blank explain runs baseline in parallel and proves the filter caused the blank
+    let blank_single = eng_a
+        .explain(
+            "Finance_SM",
+            "Total Annual Cost",
+            vec![FilterSpec {
+                column: "DimRegion[Region]".into(),
+                values: vec!["EmptyFilterVal".into()],
+                op: "is".into(),
+            }],
+            vec![],
+            None,
+            5,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        blank_single["culprit_filters"][0]["column"], "DimRegion[Region]",
+        "check 57: single-filter blank diagnosis pinpoints DimRegion[Region]"
+    );
+    assert_eq!(
+        blank_single["culprit_filters"][0]["restored_value"], json!(488001.4),
+        "check 57: reports exact unfiltered restored_value"
+    );
+
+    // Check 58: Multi-filter blank explain runs parallel leave-one-out and pinpoints ONLY the culprit filter!
+    let blank_multi = eng_a
+        .explain(
+            "Finance_SM",
+            "Total Annual Cost",
+            vec![
+                FilterSpec {
+                    column: "AssetCost[Year]".into(),
+                    values: vec!["2025".into()],
+                    op: "is".into(),
+                },
+                FilterSpec {
+                    column: "DimRegion[Region]".into(),
+                    values: vec!["EmptyFilterVal".into()],
+                    op: "is".into(),
+                },
+            ],
+            vec![],
+            None,
+            5,
+        )
+        .await
+        .unwrap();
+    let culprits = blank_multi["culprit_filters"].as_array().unwrap();
+    assert_eq!(culprits.len(), 1, "check 58: leave-one-out isolates exact 1 culprit out of 2 filters");
+    assert_eq!(culprits[0]["column"], "DimRegion[Region]", "check 58: culprit is DimRegion[Region]");
+    assert_eq!(culprits[0]["restored_value"], json!(563001.4), "check 58: dropping culprit restores 2025 total");
+
+    // Checks 59-60: semi_additive_time ontology safety refuses time-axis explain, allows entity explain,
+    // and warns when query groups a semi_additive_time measure by a time column
+    let mut semi_ov = overlay.clone();
+    semi_ov
+        .metrics
+        .iter_mut()
+        .find(|m| m.name == "Total Annual Cost")
+        .unwrap()
+        .safety
+        .additivity = "semi_additive_time".into();
+    let semi_file = ont_dir.join("semi_overlay.v1.json");
+    std::fs::write(&semi_file, serde_json::to_string_pretty(&semi_ov).unwrap()).unwrap();
+    let eng_semi = RouterEngine::new(
+        FabricClient::with_bases(
+            http.clone(),
+            AuthProvider::with_static_token(http.clone(), "tok-user-a", "alice@contoso.com"),
+            &format!("{base}/v1"),
+            &format!("{base}/v1.0/myorg"),
+        ),
+        Arc::new(LocalCache::open_memory().unwrap()),
+        None,
+    )
+    .with_ontology_path(Some(semi_file.clone()));
+
+    let semi_time_exp = eng_semi
+        .explain("Finance_SM", "Total Annual Cost", vec![], vec![], Some("AssetCost[Year]"), 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        semi_time_exp["contributors"]["skipped"], true,
+        "check 59: semi_additive_time refuses time-axis breakdown"
+    );
+    assert_eq!(
+        semi_time_exp["contributors"]["additive_check"], "semi_additive_time_axis",
+        "check 59: reports semi_additive_time_axis check"
+    );
+    let semi_entity_exp = eng_semi
+        .explain("Finance_SM", "Total Annual Cost", vec![], vec![], Some("DimRegion[Region]"), 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        semi_entity_exp["additive"], true,
+        "check 59: semi_additive_time STILL allows entity breakdown (DimRegion[Region])"
+    );
+
+    let semi_time_q = eng_semi
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            group_by: vec!["AssetCost[Year]".into()],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert!(
+        semi_time_q["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("Semi-additive over time")),
+        "check 60: query warns when grouping semi_additive_time measure by time column"
+    );
+    let _ = std::fs::remove_file(&semi_file);
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -1373,8 +1490,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 56,
-            "suite_total": 56,
+            "suite_passed": 60,
+            "suite_total": 60,
             "discover_p50_ms": discover_ms,
             "ontology_search_ms": ont_search_ms,
             "cache_hit_ms": warm_q["elapsed_ms"],

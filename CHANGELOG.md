@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Upgraded `explain` blank-cell diagnosis to run parallel leave-one-out filter probes (unfiltered baseline + drop-each-filter concurrently) so agents get the exact `culprit_filters` and restored value instead of a generic hint.
+- Added `semi_additive_time` enforcement across `explain` (blocking time-axis driver shares while allowing entity breakdowns and excluding time columns from auto-candidates) and `query` (warning when grouping a `semi_additive_time` measure across a time column).
 - Fixed silent empty-join bug in `cross_model_filter`: when the source model returns 0 matching keys (or a leaf node has 0 descendants), `query` now returns 0 rows immediately instead of dropping the empty filter and returning unfiltered totals.
 - Unified `cross_model_filter` source filters onto shared `build_filter_expr` so cross-model joins support all 9 filter operators (`is`, `is_not`, `from`, `after`, `up_to`, `before`, `between`, `contains`, `starts_with`) and type-aware date/numeric DAX literals.
 - Fixed multi-group `query_batch` fusion `fused_calls_saved` accounting and ensured fused slots preserve resolved Virtual Ontology metric synonyms during row projection.
@@ -11,7 +13,7 @@
 - Hardened `validate_readonly_dax` to block whitespace-padded `SUM( [Ratio] )` and `SUMX(..., [Ratio])` on non-additive measures, and fixed `detect_kpi_conflicts` to preserve each conflicting measure's exact original name.
 - Added native text filter operators `contains` (`CONTAINSSTRING`) and `starts_with` (`LEFT(..., LEN(...))`) in `query` and `explain`, with strict operator validation so filter typos fail cleanly instead of silently running `TREATAS`.
 - Added unambiguous certified Virtual Ontology metric synonym auto-resolution inside `query` (with `resolved_measures` receipts) and `explain`.
-- Expanded automated release verification suite to `56 / 56` checks (`0` clippy warnings).
+- Expanded automated release verification suite to `60 / 60` checks (`0` clippy warnings).
 
 ## v0.3.0 (2026-12-17)
 
