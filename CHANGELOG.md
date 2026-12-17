@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Hardened `validate_readonly_dax` to block whitespace-padded `SUM( [Ratio] )` and `SUMX(..., [Ratio])` on non-additive measures, and fixed `detect_kpi_conflicts` to preserve each conflicting measure's exact original name.
+- Added native text filter operators `contains` (`CONTAINSSTRING`) and `starts_with` (`LEFT(..., LEN(...))`) in `query` and `explain`, with strict operator validation so filter typos fail cleanly instead of silently running `TREATAS`.
+- Added unambiguous certified Virtual Ontology metric synonym auto-resolution inside `query` (with `resolved_measures` receipts) and `explain`.
+- Expanded automated release verification suite to `48 / 48` checks (`0` clippy warnings).
+
 ## v0.3.0 (2026-12-17)
 
 - Published MIT JSON Schemas (`schemas/virtual-ontology.v1.schema.json` with 4 collections: `models`, `concepts`, `metrics`, `links`, plus companion `schemas/gaps.v1.schema.json`).

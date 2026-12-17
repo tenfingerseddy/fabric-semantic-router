@@ -89,14 +89,21 @@ pub fn validate_readonly_dax(dax: &str, schema: &ModelSchema) -> Result<()> {
             bail!("Blocked mutating command in read-only router.");
         }
     }
-    // Block illegal SUM([NonAdditiveMeasure]) or SUMX(..., [NonAdditiveMeasure])
+    // Block illegal SUM([NonAdditiveMeasure]) (with optional spaces) and SUMX(..., [NonAdditiveMeasure])
+    let compact: String = up.chars().filter(|c| !c.is_whitespace()).collect();
     for m in &schema.measures {
         if !m.additive {
-            let needle = format!("SUM([{}])", m.name.to_uppercase());
-            let needle2 = format!("SUM('{}'[{}])", m.table.to_uppercase(), m.name.to_uppercase());
-            if up.contains(&needle) || up.contains(&needle2) {
+            let m_up = m.name.to_uppercase();
+            let m_compact: String = m_up.chars().filter(|c| !c.is_whitespace()).collect();
+            let t_compact: String = m.table.to_uppercase().chars().filter(|c| !c.is_whitespace()).collect();
+            let sum_direct = compact.contains(&format!("SUM([{m_compact}])"))
+                || compact.contains(&format!("SUM('{t_compact}'[{m_compact}])"));
+            let sumx_wrap = compact.contains("SUMX(")
+                && (compact.contains(&format!("[{m_compact}])"))
+                    || compact.contains(&format!(",[{m_compact}]")));
+            if sum_direct || sumx_wrap {
                 bail!(
-                    "Blocked illegal SUM on non-additive measure '{}' (auto-detected from live DAX: {}). Evaluate [{}] directly instead.",
+                    "Blocked illegal SUM/SUMX on non-additive measure '{}' (auto-detected from live DAX: {}). Evaluate [{}] directly instead.",
                     m.name,
                     m.expression,
                     m.name
@@ -239,7 +246,8 @@ pub fn format_dax_literal(val: &str, data_type: Option<&str>) -> String {
 }
 
 /// Build safe, bounded `SUMMARIZECOLUMNS` + `TREATAS`/`FILTER` + `TOPN` + `ORDER BY` DAX.
-/// Supports `is`, `is_not`, `from` (>=), `after` (>), `up_to` (<=), `before` (<), and `between`.
+/// Supports `is`, `is_not`, `from` (>=), `after` (>), `up_to` (<=), `before` (<), `between`,
+/// `contains` (CONTAINSSTRING), and `starts_with` (LEFT).
 #[allow(clippy::too_many_arguments)]
 pub fn build_structured_dax(
     schema: &ModelSchema,
@@ -272,6 +280,15 @@ pub fn build_structured_dax(
         let qt = quote_table(&t);
         let op = f.op.trim().to_lowercase();
         match op.as_str() {
+            "is" | "" => {
+                let vals = f
+                    .values
+                    .iter()
+                    .map(|v| format_dax_literal(v, col_dt))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                args.push(format!("TREATAS({{{vals}}}, {qt}[{c}])"));
+            }
             "is_not" => {
                 let vals = f
                     .values
@@ -301,14 +318,32 @@ pub fn build_structured_dax(
                     "FILTER(ALL({qt}[{c}]), {qt}[{c}] >= {lo} && {qt}[{c}] <= {hi})"
                 ));
             }
-            _ => {
-                let vals = f
+            "contains" => {
+                let preds = f
                     .values
                     .iter()
-                    .map(|v| format_dax_literal(v, col_dt))
+                    .map(|v| format!("CONTAINSSTRING({qt}[{c}], {})", quote_dax_str(v)))
                     .collect::<Vec<_>>()
-                    .join(", ");
-                args.push(format!("TREATAS({{{vals}}}, {qt}[{c}])"));
+                    .join(" || ");
+                args.push(format!("FILTER(ALL({qt}[{c}]), {preds})"));
+            }
+            "starts_with" => {
+                let preds = f
+                    .values
+                    .iter()
+                    .map(|v| {
+                        let qv = quote_dax_str(v);
+                        format!("LEFT({qt}[{c}], LEN({qv})) = {qv}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                args.push(format!("FILTER(ALL({qt}[{c}]), {preds})"));
+            }
+            other => {
+                bail!(
+                    "Unsupported filter op '{other}' on '{}'. Use one of: is, is_not, from, after, up_to, before, between, contains, starts_with.",
+                    f.column
+                );
             }
         }
     }
@@ -412,7 +447,7 @@ pub fn discover_parent_chains(models: &[ModelSchema]) -> Vec<ParentChain> {
 
 /// Metric conflict radar: flag whenever two live models define the same measure name with different DAX!
 pub fn detect_kpi_conflicts(models: &[ModelSchema]) -> Vec<KpiConflict> {
-    let mut by_name: BTreeMap<String, Vec<KpiDefinition>> = BTreeMap::new();
+    let mut by_name: BTreeMap<String, (String, Vec<KpiDefinition>)> = BTreeMap::new();
     for m in models {
         for mea in &m.measures {
             if mea.is_hidden {
@@ -420,7 +455,8 @@ pub fn detect_kpi_conflicts(models: &[ModelSchema]) -> Vec<KpiConflict> {
             }
             by_name
                 .entry(mea.name.to_lowercase())
-                .or_default()
+                .or_insert_with(|| (mea.name.clone(), Vec::new()))
+                .1
                 .push(KpiDefinition {
                     model: m.model_name.clone(),
                     workspace: m.workspace_name.clone(),
@@ -429,7 +465,7 @@ pub fn detect_kpi_conflicts(models: &[ModelSchema]) -> Vec<KpiConflict> {
         }
     }
     let mut conflicts = Vec::new();
-    for (_, defs) in by_name {
+    for (_, (original, defs)) in by_name {
         if defs.len() < 2 {
             continue;
         }
@@ -444,13 +480,6 @@ pub fn detect_kpi_conflicts(models: &[ModelSchema]) -> Vec<KpiConflict> {
             })
             .collect();
         if norm_exprs.len() > 1 {
-            // Preserve original casing from first matching measure
-            let original = models
-                .iter()
-                .flat_map(|m| m.measures.iter())
-                .find(|mea| mea.expression == defs[0].expression)
-                .map(|mea| mea.name.clone())
-                .unwrap_or_default();
             conflicts.push(KpiConflict {
                 measure_name: original,
                 definitions: defs,

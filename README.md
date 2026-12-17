@@ -23,7 +23,7 @@ Microsoft Fabric Ontology is also TMDL under the hood, yet it forces you to copy
 
 1. **`discover`:** Searches all live workspaces and models via a local user-scoped `SQLite FTS5` index (`< 2 ms`). Auto-links shared keys (`CustomerId`, `AssetId`), detects parent chains, marks non-additive ratios from DAX, ranks certified models first when a Virtual Ontology overlay is loaded, and flags when two models define the same KPI differently.
 2. **`peek`:** Checks real distinct column values, date ranges, and nulls (cached per user and model refresh) so agents never guess filter spellings.
-3. **`query`:** Runs 1 or up to 12 queries in parallel across multiple live models over warm HTTP/2. Accepts structured slices (`measures`, `group_by`, `filters` supporting `is`, `is_not`, `from`, `after`, `up_to`, `before`, `between` with ISO dates and numeric types, plus automatic fuzzy value resolution from cached dimensions), cross-model key/chain joins (`cross_model_filter` pushed via `TREATAS`), OR full read-only `EVALUATE` DAX. Automatically fuses same-grain queries on one model into a single HTTP call, blocks illegal ratio `SUM`s (from live DAX or ontology safety overrides), checks active joins, dedupes in-flight calls, and caches per user+refresh.
+3. **`query`:** Runs 1 or up to 12 queries in parallel across multiple live models over warm HTTP/2. Accepts structured slices (`measures`, `group_by`, `filters` supporting `is`, `is_not`, `from`, `after`, `up_to`, `before`, `between`, `contains`, `starts_with` with ISO dates and numeric types, plus automatic fuzzy value resolution from cached dimensions and certified Virtual Ontology metric synonym resolution), cross-model key/chain joins (`cross_model_filter` pushed via `TREATAS`), OR full read-only `EVALUATE` DAX. Automatically fuses same-grain queries on one model into a single HTTP call, blocks illegal ratio `SUM`/`SUMX` (from live DAX or ontology safety overrides), checks active joins, dedupes in-flight calls, and caches per user+refresh.
 4. **`explain`:** Single-shot parallel top-drivers breakdown, period-over-period variance attribution (`compare_filters`), non-additive guard (by DAX, name, sum-of-parts math, or ontology override), and plain-English "why is this blank?" diagnosis.
 
 ### Open Virtual Ontology Tools
@@ -82,7 +82,7 @@ Pass `["--workspace", "Finance Prod"]` in `args` to scope to one workspace.
 ## Run the Automated Verification Suite
 
 ```bash
-# Offline 44-check HTTP/2 mock suite + cold-boot & cache speed bars:
+# Offline 48-check HTTP/2 mock suite + cold-boot & cache speed bars:
 ./eval.sh
 
 # Include live Microsoft Fabric verification:

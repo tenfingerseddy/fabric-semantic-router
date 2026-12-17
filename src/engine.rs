@@ -158,6 +158,41 @@ impl RouterEngine {
             .map(|m| m.safety.clone())
     }
 
+    /// Resolve a requested measure name or unambiguous Virtual Ontology synonym to the exact measure name on `schema`.
+    async fn resolve_measure_name(&self, schema: &ModelSchema, requested: &str) -> Option<String> {
+        if let Some(m) = schema
+            .measures
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(requested.trim()))
+        {
+            return Some(m.name.clone());
+        }
+        let ont = if self.ontology_path.is_some() {
+            self.current_ontology(false).await.ok()?
+        } else {
+            self.ontology_state.read().await.as_ref().map(|(o, _)| o.clone())?
+        };
+        let resolved = ontology::resolve_term(&ont, requested, Some("metric"));
+        if resolved["ambiguous"].as_bool().unwrap_or(true) {
+            return None;
+        }
+        let bindings = resolved["resolved"]["bindings"].as_array()?;
+        for b in bindings {
+            let b_mid = b["modelId"].as_str().unwrap_or("");
+            let b_mea = b["measure"].as_str().unwrap_or("");
+            if b_mid.eq_ignore_ascii_case(&schema.model_id) {
+                if let Some(m) = schema
+                    .measures
+                    .iter()
+                    .find(|m| m.name.eq_ignore_ascii_case(b_mea))
+                {
+                    return Some(m.name.clone());
+                }
+            }
+        }
+        None
+    }
+
     pub async fn ensure_catalog(&self, force_refresh: bool, ws_override: Option<&str>) -> Result<Vec<ModelSchema>> {
         let user_hash = self.fabric.auth().user_hash().await?;
         if !force_refresh {
@@ -684,6 +719,7 @@ impl RouterEngine {
 
         let mut warnings = Vec::new();
         let mut resolved_filters: Vec<Value> = Vec::new();
+        let mut resolved_measures: Vec<Value> = Vec::new();
         let (dax, statement) = if let Some(raw_dax) = spec.dax.as_deref() {
             if let Err(e) = validate_readonly_dax(raw_dax, &schema) {
                 return json!({
@@ -721,6 +757,19 @@ impl RouterEngine {
             }
             (raw_dax.trim().to_string(), format!("Executed read-only DAX against {}.", schema.model_name))
         } else {
+            // Auto-resolve exact casing or unambiguous Virtual Ontology metric synonyms (e.g. "opex" -> "Total Annual Cost")
+            for m in &mut spec.measures {
+                if let Some(exact) = self.resolve_measure_name(&schema, m).await {
+                    if exact != *m {
+                        resolved_measures.push(json!({ "from": m.clone(), "to": exact.clone() }));
+                        if spec.sort_by.as_deref().map(|s| s.eq_ignore_ascii_case(m)).unwrap_or(false) {
+                            spec.sort_by = Some(exact.clone());
+                        }
+                        *m = exact;
+                    }
+                }
+            }
+
             // Auto-resolve fuzzy string filter spellings against user-scoped dim_cache (<0.1ms, zero extra calls)
             for f in &mut spec.filters {
                 if !matches!(f.op.to_lowercase().as_str(), "is" | "is_not") {
@@ -815,6 +864,7 @@ impl RouterEngine {
                 "row_count": rows.len(),
                 "rows": rows,
                 "resolved_filters": resolved_filters,
+                "resolved_measures": resolved_measures,
                 "warnings": warnings,
                 "elapsed_ms": elapsed_ms(t0),
             });
@@ -869,6 +919,7 @@ impl RouterEngine {
             "row_count": capped.len(),
             "rows": capped,
             "resolved_filters": resolved_filters,
+            "resolved_measures": resolved_measures,
             "warnings": warnings,
             "elapsed_ms": elapsed_ms(t0),
         })
@@ -887,10 +938,14 @@ impl RouterEngine {
     ) -> Result<Value> {
         let t0 = Instant::now();
         let schema = self.resolve_model(model_name).await?;
+        let target_name = self
+            .resolve_measure_name(&schema, measure_name)
+            .await
+            .unwrap_or_else(|| measure_name.to_string());
         let measure = schema
             .measures
             .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(measure_name))
+            .find(|m| m.name.eq_ignore_ascii_case(&target_name))
             .ok_or_else(|| anyhow!("Measure '{measure_name}' not found in '{}'", schema.model_name))?
             .clone();
 

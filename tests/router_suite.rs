@@ -12,9 +12,9 @@ use axum::{
 use fabric_semantic_router::{
     auth::AuthProvider,
     cache::LocalCache,
-    dax::FilterSpec,
+    dax::{build_structured_dax, detect_kpi_conflicts, validate_readonly_dax, FilterSpec},
     engine::{bfs_chain_ids, CrossModelFilter, RouterEngine, SingleQuerySpec},
-    fabric::FabricClient,
+    fabric::{FabricClient, MeasureMeta, ModelSchema},
     http::build_router,
     mcp::handle_rpc,
     ontology::{
@@ -955,6 +955,151 @@ async fn full_24_check_suite_and_speed_bars() {
         "check 44: --ontology file hot-reloaded on disk mtime change"
     );
 
+    // Check 45: validate_readonly_dax blocks whitespace-padded SUM( [M] ) AND SUMX(..., [M]) on ratios
+    let ops_schema = live_models.iter().find(|m| m.model_name == "Operations_SM").unwrap();
+    assert!(
+        validate_readonly_dax("EVALUATE ROW(\"bad\", SUM( [Utilization %] ))", ops_schema).is_err(),
+        "check 45: whitespace-padded SUM( [Ratio] ) blocked"
+    );
+    assert!(
+        validate_readonly_dax(
+            "EVALUATE ROW(\"bad\", SUMX(VALUES('Asset'[Region]), [Utilization %]))",
+            ops_schema
+        )
+        .is_err(),
+        "check 45: SUMX(..., [Ratio]) blocked"
+    );
+
+    // Check 46: Native text filters (contains -> CONTAINSSTRING, starts_with -> LEFT) & invalid op rejected
+    let fin_schema = live_models.iter().find(|m| m.model_name == "Finance_SM").unwrap();
+    let (dax_contains, _) = build_structured_dax(
+        fin_schema,
+        &["Total Annual Cost".into()],
+        &["DimRegion[Region]".into()],
+        &[
+            FilterSpec {
+                column: "DimRegion[Region]".into(),
+                values: vec!["Nor".into(), "Sou".into()],
+                op: "contains".into(),
+            },
+            FilterSpec {
+                column: "DimRegion[Region]".into(),
+                values: vec!["N".into()],
+                op: "starts_with".into(),
+            },
+        ],
+        None,
+        None,
+        true,
+        100,
+    )
+    .unwrap();
+    assert!(
+        dax_contains.contains("CONTAINSSTRING('DimRegion'[Region], \"Nor\") || CONTAINSSTRING('DimRegion'[Region], \"Sou\")"),
+        "check 46: contains generates CONTAINSSTRING OR predicate"
+    );
+    assert!(
+        dax_contains.contains("LEFT('DimRegion'[Region], LEN(\"N\")) = \"N\""),
+        "check 46: starts_with generates LEFT(..., LEN(...)) predicate"
+    );
+    let bad_op = build_structured_dax(
+        fin_schema,
+        &["Total Annual Cost".into()],
+        &[],
+        &[FilterSpec {
+            column: "DimRegion[Region]".into(),
+            values: vec!["North".into()],
+            op: "gt".into(),
+        }],
+        None,
+        None,
+        true,
+        100,
+    );
+    assert!(bad_op.is_err(), "check 46: unsupported filter op 'gt' rejected cleanly instead of silently running TREATAS");
+
+    // Check 47: Certified Virtual Ontology synonym auto-resolves inside query AND explain
+    let syn_q = eng_ov
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["opex".into()],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(syn_q["ok"], true, "check 47: query with certified synonym 'opex' succeeds");
+    assert_eq!(
+        syn_q["resolved_measures"][0]["to"], "Total Annual Cost",
+        "check 47: query records resolved_measures receipt"
+    );
+    let syn_exp = eng_ov
+        .explain("Finance_SM", "opex", vec![], vec![], None, 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        syn_exp["measure"], "Total Annual Cost",
+        "check 47: explain auto-resolves certified synonym 'opex' to Total Annual Cost"
+    );
+
+    // Check 48: detect_kpi_conflicts preserves exact measure name even when an unrelated measure shares the expression
+    let dup_expr_models = vec![
+        ModelSchema {
+            workspace_id: "w1".into(),
+            workspace_name: "W".into(),
+            model_id: "m1".into(),
+            model_name: "M1".into(),
+            refresh_gen: "r1".into(),
+            tables: vec![],
+            columns: vec![],
+            measures: vec![
+                MeasureMeta {
+                    table: "F".into(),
+                    name: "Alpha Total".into(),
+                    expression: "SUM(F[Amt])".into(),
+                    format_string: String::new(),
+                    description: String::new(),
+                    display_folder: String::new(),
+                    is_hidden: false,
+                    additive: true,
+                },
+                MeasureMeta {
+                    table: "F".into(),
+                    name: "Gross Margin".into(),
+                    expression: "SUM(F[Amt])".into(),
+                    format_string: String::new(),
+                    description: String::new(),
+                    display_folder: String::new(),
+                    is_hidden: false,
+                    additive: true,
+                },
+            ],
+            relationships: vec![],
+        },
+        ModelSchema {
+            workspace_id: "w1".into(),
+            workspace_name: "W".into(),
+            model_id: "m2".into(),
+            model_name: "M2".into(),
+            refresh_gen: "r1".into(),
+            tables: vec![],
+            columns: vec![],
+            measures: vec![MeasureMeta {
+                table: "F".into(),
+                name: "Gross Margin".into(),
+                expression: "SUM(F[Amt]) - SUM(F[Cost])".into(),
+                format_string: String::new(),
+                description: String::new(),
+                display_folder: String::new(),
+                is_hidden: false,
+                additive: true,
+            }],
+            relationships: vec![],
+        },
+    ];
+    let confs = detect_kpi_conflicts(&dup_expr_models);
+    assert_eq!(confs.len(), 1, "check 48: 1 conflict detected");
+    assert_eq!(confs[0].measure_name, "Gross Margin", "check 48: exact measure name preserved (not Alpha Total)");
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -963,8 +1108,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 44,
-            "suite_total": 44,
+            "suite_passed": 48,
+            "suite_total": 48,
             "discover_p50_ms": discover_ms,
             "ontology_search_ms": ont_search_ms,
             "cache_hit_ms": warm_q["elapsed_ms"],
