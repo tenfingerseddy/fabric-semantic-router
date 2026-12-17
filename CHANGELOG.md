@@ -2,13 +2,16 @@
 
 ## Unreleased
 
+- Fixed silent empty-join bug in `cross_model_filter`: when the source model returns 0 matching keys (or a leaf node has 0 descendants), `query` now returns 0 rows immediately instead of dropping the empty filter and returning unfiltered totals.
+- Unified `cross_model_filter` source filters onto shared `build_filter_expr` so cross-model joins support all 9 filter operators (`is`, `is_not`, `from`, `after`, `up_to`, `before`, `between`, `contains`, `starts_with`) and type-aware date/numeric DAX literals.
+- Fixed multi-group `query_batch` fusion `fused_calls_saved` accounting and ensured fused slots preserve resolved Virtual Ontology metric synonyms during row projection.
 - Added Fabric REST pagination (`continuationUri` and `continuationToken`) in `list_workspaces` and `list_semantic_models` so large tenants with 100+ workspaces or models never truncate silently.
 - Added bounded `429`/`502`/`503`/`504` retry with `Retry-After` backoff across Fabric workspace/model discovery and Power BI `executeQueries` so capacity throttling does not break concurrent bursts.
 - Added clean Power BI `pbi.error` detail extraction so DAX errors return concise, actionable text instead of raw nested JSON envelopes.
 - Hardened `validate_readonly_dax` to block whitespace-padded `SUM( [Ratio] )` and `SUMX(..., [Ratio])` on non-additive measures, and fixed `detect_kpi_conflicts` to preserve each conflicting measure's exact original name.
 - Added native text filter operators `contains` (`CONTAINSSTRING`) and `starts_with` (`LEFT(..., LEN(...))`) in `query` and `explain`, with strict operator validation so filter typos fail cleanly instead of silently running `TREATAS`.
 - Added unambiguous certified Virtual Ontology metric synonym auto-resolution inside `query` (with `resolved_measures` receipts) and `explain`.
-- Expanded automated release verification suite to `52 / 52` checks (`0` clippy warnings).
+- Expanded automated release verification suite to `56 / 56` checks (`0` clippy warnings).
 
 ## v0.3.0 (2026-12-17)
 

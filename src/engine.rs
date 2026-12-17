@@ -3,8 +3,9 @@
 use crate::auth::sha256_hex;
 use crate::cache::LocalCache;
 use crate::dax::{
-    build_structured_dax, check_reachability, detect_kpi_conflicts, discover_parent_chains,
-    discover_shared_keys, quote_table, split_table_column, validate_readonly_dax, FilterSpec,
+    build_filter_expr, build_structured_dax, check_reachability, detect_kpi_conflicts,
+    discover_parent_chains, discover_shared_keys, quote_table, split_table_column,
+    validate_readonly_dax, FilterSpec,
 };
 use crate::fabric::{FabricClient, ModelSchema};
 use crate::ontology::{self, MetricSafety, VirtualOntology};
@@ -526,6 +527,11 @@ impl RouterEngine {
             }
         }
 
+        let fused_calls_saved: usize = fused_groups
+            .iter()
+            .map(|g| g.len().saturating_sub(1))
+            .sum();
+
         let conflicts_ref = &conflicts;
         let single_futs = singles.into_iter().map(|(idx, spec)| async move {
             vec![(idx, self.run_one_query(spec, conflicts_ref).await)]
@@ -543,17 +549,31 @@ impl RouterEngine {
                 }
             }
             let base = self.run_one_query(merged, conflicts_ref).await;
+            // Map any resolved ontology synonym ("opex" -> "Total Annual Cost") so projection keeps the resolved column
+            let mut syn_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+            if let Some(rms) = base["resolved_measures"].as_array() {
+                for rm in rms {
+                    if let (Some(from), Some(to)) = (rm["from"].as_str(), rm["to"].as_str()) {
+                        syn_map.insert(from.to_lowercase(), to.to_string());
+                    }
+                }
+            }
             group
                 .into_iter()
                 .map(|(idx, orig)| {
                     let mut proj = base.clone();
                     if proj["ok"].as_bool().unwrap_or(false) {
-                        // Project only the columns and measures requested by this slot
+                        // Project only the columns and measures requested by this slot (including resolved synonyms)
                         let mut keep: std::collections::HashSet<String> = orig
                             .measures
                             .iter()
                             .cloned()
                             .collect();
+                        for m in &orig.measures {
+                            if let Some(resolved) = syn_map.get(&m.to_lowercase()) {
+                                keep.insert(resolved.clone());
+                            }
+                        }
                         for gcol in &orig.group_by {
                             if let Ok((_, c)) = split_table_column(gcol) {
                                 keep.insert(c);
@@ -592,11 +612,6 @@ impl RouterEngine {
                 results[idx] = val;
             }
         }
-        let fused_calls_saved: usize = results
-            .iter()
-            .filter(|r| r["fused"].as_bool().unwrap_or(false))
-            .count()
-            .saturating_sub(if results.iter().any(|r| r["fused"].as_bool().unwrap_or(false)) { 1 } else { 0 });
 
         Ok(json!({
             "batch_count": results.len(),
@@ -616,17 +631,9 @@ impl RouterEngine {
         } else {
             let mut fargs: Vec<String> = Vec::new();
             for f in &cmf.filters {
-                if f.values.is_empty() {
-                    continue;
+                if let Some(expr) = build_filter_expr(&src, f)? {
+                    fargs.push(expr);
                 }
-                let (ft, fc) = split_table_column(&f.column)?;
-                let vals = f
-                    .values
-                    .iter()
-                    .map(|v| format!("\"{}\"", v.replace('"', "\"\"")))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                fargs.push(format!("TREATAS({{{vals}}}, {}[{fc}])", quote_table(&ft)));
             }
             if fargs.is_empty() {
                 format!("EVALUATE SUMMARIZE({qt}, {qt}[{}])", cmf.key_column)
@@ -695,7 +702,33 @@ impl RouterEngine {
         if let Some(cmf) = spec.cross_model_filter.clone() {
             match self.resolve_cross_model_filter(&cmf).await {
                 Ok(fspec) => {
-                    bridged_from = Some(cmf.from_model);
+                    bridged_from = Some(cmf.from_model.clone());
+                    // Empty cross-model key intersection MUST return 0 rows instead of silently dropping the filter!
+                    if fspec.values.is_empty() {
+                        let target_name = self
+                            .resolve_model(&spec.model)
+                            .await
+                            .map(|s| s.model_name)
+                            .unwrap_or_else(|_| spec.model.clone());
+                        return json!({
+                            "ok": true,
+                            "blocked": false,
+                            "model": target_name,
+                            "bridged_from": bridged_from,
+                            "statement": format!(
+                                "Cross-model filter from {} matched 0 keys for {}; returned 0 rows safely without querying unfiltered totals.",
+                                cmf.from_model, cmf.target_column
+                            ),
+                            "cached": false,
+                            "deduped": false,
+                            "row_count": 0,
+                            "rows": [],
+                            "resolved_filters": [],
+                            "resolved_measures": [],
+                            "warnings": [],
+                            "elapsed_ms": elapsed_ms(t0),
+                        });
+                    }
                     spec.filters.push(fspec);
                 }
                 Err(e) => {

@@ -245,6 +245,88 @@ pub fn format_dax_literal(val: &str, data_type: Option<&str>) -> String {
     quote_dax_str(trimmed)
 }
 
+/// Build a single DAX filter argument (`TREATAS` or `FILTER(ALL(...), ...)`) for a `FilterSpec`,
+/// with type-aware ISO date / numeric literals and strict operator validation.
+pub fn build_filter_expr(schema: &ModelSchema, f: &FilterSpec) -> Result<Option<String>> {
+    if f.values.is_empty() {
+        return Ok(None);
+    }
+    let (t, c) = split_table_column(&f.column)?;
+    let col_dt = schema
+        .columns
+        .iter()
+        .find(|cm| cm.table.eq_ignore_ascii_case(&t) && cm.name.eq_ignore_ascii_case(&c))
+        .map(|cm| cm.data_type.as_str());
+    let qt = quote_table(&t);
+    let op = f.op.trim().to_lowercase();
+    let expr = match op.as_str() {
+        "is" | "" => {
+            let vals = f
+                .values
+                .iter()
+                .map(|v| format_dax_literal(v, col_dt))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("TREATAS({{{vals}}}, {qt}[{c}])")
+        }
+        "is_not" => {
+            let vals = f
+                .values
+                .iter()
+                .map(|v| format_dax_literal(v, col_dt))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("FILTER(ALL({qt}[{c}]), NOT({qt}[{c}] IN {{{vals}}}))")
+        }
+        "from" | "after" | "up_to" | "before" => {
+            let sym = match op.as_str() {
+                "from" => ">=",
+                "after" => ">",
+                "up_to" => "<=",
+                _ => "<",
+            };
+            let lit = format_dax_literal(&f.values[0], col_dt);
+            format!("FILTER(ALL({qt}[{c}]), {qt}[{c}] {sym} {lit})")
+        }
+        "between" => {
+            if f.values.len() < 2 {
+                bail!("Filter op 'between' on '{}' requires 2 values [start, end].", f.column);
+            }
+            let lo = format_dax_literal(&f.values[0], col_dt);
+            let hi = format_dax_literal(&f.values[1], col_dt);
+            format!("FILTER(ALL({qt}[{c}]), {qt}[{c}] >= {lo} && {qt}[{c}] <= {hi})")
+        }
+        "contains" => {
+            let preds = f
+                .values
+                .iter()
+                .map(|v| format!("CONTAINSSTRING({qt}[{c}], {})", quote_dax_str(v)))
+                .collect::<Vec<_>>()
+                .join(" || ");
+            format!("FILTER(ALL({qt}[{c}]), {preds})")
+        }
+        "starts_with" => {
+            let preds = f
+                .values
+                .iter()
+                .map(|v| {
+                    let qv = quote_dax_str(v);
+                    format!("LEFT({qt}[{c}], LEN({qv})) = {qv}")
+                })
+                .collect::<Vec<_>>()
+                .join(" || ");
+            format!("FILTER(ALL({qt}[{c}]), {preds})")
+        }
+        other => {
+            bail!(
+                "Unsupported filter op '{other}' on '{}'. Use one of: is, is_not, from, after, up_to, before, between, contains, starts_with.",
+                f.column
+            );
+        }
+    };
+    Ok(Some(expr))
+}
+
 /// Build safe, bounded `SUMMARIZECOLUMNS` + `TREATAS`/`FILTER` + `TOPN` + `ORDER BY` DAX.
 /// Supports `is`, `is_not`, `from` (>=), `after` (>), `up_to` (<=), `before` (<), `between`,
 /// `contains` (CONTAINSSTRING), and `starts_with` (LEFT).
@@ -268,83 +350,8 @@ pub fn build_structured_dax(
         args.push(format!("{}[{}]", quote_table(&t), c));
     }
     for f in filters {
-        if f.values.is_empty() {
-            continue;
-        }
-        let (t, c) = split_table_column(&f.column)?;
-        let col_dt = schema
-            .columns
-            .iter()
-            .find(|cm| cm.table.eq_ignore_ascii_case(&t) && cm.name.eq_ignore_ascii_case(&c))
-            .map(|cm| cm.data_type.as_str());
-        let qt = quote_table(&t);
-        let op = f.op.trim().to_lowercase();
-        match op.as_str() {
-            "is" | "" => {
-                let vals = f
-                    .values
-                    .iter()
-                    .map(|v| format_dax_literal(v, col_dt))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                args.push(format!("TREATAS({{{vals}}}, {qt}[{c}])"));
-            }
-            "is_not" => {
-                let vals = f
-                    .values
-                    .iter()
-                    .map(|v| format_dax_literal(v, col_dt))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                args.push(format!("FILTER(ALL({qt}[{c}]), NOT({qt}[{c}] IN {{{vals}}}))"));
-            }
-            "from" | "after" | "up_to" | "before" => {
-                let sym = match op.as_str() {
-                    "from" => ">=",
-                    "after" => ">",
-                    "up_to" => "<=",
-                    _ => "<",
-                };
-                let lit = format_dax_literal(&f.values[0], col_dt);
-                args.push(format!("FILTER(ALL({qt}[{c}]), {qt}[{c}] {sym} {lit})"));
-            }
-            "between" => {
-                if f.values.len() < 2 {
-                    bail!("Filter op 'between' on '{}' requires 2 values [start, end].", f.column);
-                }
-                let lo = format_dax_literal(&f.values[0], col_dt);
-                let hi = format_dax_literal(&f.values[1], col_dt);
-                args.push(format!(
-                    "FILTER(ALL({qt}[{c}]), {qt}[{c}] >= {lo} && {qt}[{c}] <= {hi})"
-                ));
-            }
-            "contains" => {
-                let preds = f
-                    .values
-                    .iter()
-                    .map(|v| format!("CONTAINSSTRING({qt}[{c}], {})", quote_dax_str(v)))
-                    .collect::<Vec<_>>()
-                    .join(" || ");
-                args.push(format!("FILTER(ALL({qt}[{c}]), {preds})"));
-            }
-            "starts_with" => {
-                let preds = f
-                    .values
-                    .iter()
-                    .map(|v| {
-                        let qv = quote_dax_str(v);
-                        format!("LEFT({qt}[{c}], LEN({qv})) = {qv}")
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" || ");
-                args.push(format!("FILTER(ALL({qt}[{c}]), {preds})"));
-            }
-            other => {
-                bail!(
-                    "Unsupported filter op '{other}' on '{}'. Use one of: is, is_not, from, after, up_to, before, between, contains, starts_with.",
-                    f.column
-                );
-            }
+        if let Some(expr) = build_filter_expr(schema, f)? {
+            args.push(expr);
         }
     }
     for m in measures {

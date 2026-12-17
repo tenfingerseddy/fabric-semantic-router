@@ -1227,6 +1227,144 @@ async fn full_24_check_suite_and_speed_bars() {
         "check 52: execute_dax surfaces concise Power BI error without noisy JSON wrapper (got: {dax_err})"
     );
 
+    // Check 53: Empty cross_model_filter (0 matching keys) returns 0 rows safely without querying unfiltered totals!
+    let calls_before_empty_cmf = state.query_calls.load(Ordering::SeqCst);
+    let empty_cmf = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            cross_model_filter: Some(CrossModelFilter {
+                from_model: "Operations_SM".into(),
+                table: "Asset".into(),
+                key_column: "AssetId".into(),
+                target_column: "AssetCost[AssetId]".into(),
+                filters: vec![],
+                parent_column: Some("ParentAssetId".into()),
+                start_id: Some("LEAF-NO-CHILDREN".into()),
+                max_hops: 3,
+            }),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    let calls_after_empty_cmf = state.query_calls.load(Ordering::SeqCst);
+    assert_eq!(empty_cmf["ok"], true, "check 53: empty cross_model_filter returns ok=true");
+    assert_eq!(empty_cmf["row_count"], 0, "check 53: empty cross_model_filter returns 0 rows (never unfiltered total)");
+    assert!(empty_cmf["rows"].as_array().unwrap().is_empty(), "check 53: rows array empty");
+    assert!(
+        calls_after_empty_cmf - calls_before_empty_cmf <= 1,
+        "check 53: zero wasted target HTTP call when cross_model_filter matches 0 keys"
+    );
+
+    // Check 54: cross_model_filter honors non-'is' filter ops (e.g. contains) and rejects invalid ops cleanly
+    let bad_cmf_op = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            cross_model_filter: Some(CrossModelFilter {
+                from_model: "Operations_SM".into(),
+                table: "Asset".into(),
+                key_column: "AssetId".into(),
+                target_column: "AssetCost[AssetId]".into(),
+                filters: vec![FilterSpec {
+                    column: "Asset[Region]".into(),
+                    values: vec!["North".into()],
+                    op: "invalid_op".into(),
+                }],
+                parent_column: None,
+                start_id: None,
+                max_hops: 2,
+            }),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(bad_cmf_op["ok"], false, "check 54: cross_model_filter validates filter ops via shared build_filter_expr");
+    assert!(
+        bad_cmf_op["error"].as_str().unwrap_or("").contains("Unsupported filter op"),
+        "check 54: actionable unsupported op message in cross_model_filter"
+    );
+
+    // Check 55: Multi-group query_batch fusion computes exact fused_calls_saved (2 groups of 2 -> saved 2, not 3)
+    let multi_fuse = eng_a
+        .query_batch(vec![
+            SingleQuerySpec {
+                model: "Finance_SM".into(),
+                measures: vec!["Total Annual Cost".into()],
+                group_by: vec!["DimRegion[Region]".into()],
+                filters: vec![FilterSpec {
+                    column: "DimRegion[Region]".into(),
+                    values: vec!["North".into()],
+                    op: "is".into(),
+                }],
+                ..Default::default()
+            },
+            SingleQuerySpec {
+                model: "Finance_SM".into(),
+                measures: vec!["Net Revenue".into()],
+                group_by: vec!["DimRegion[Region]".into()],
+                filters: vec![FilterSpec {
+                    column: "DimRegion[Region]".into(),
+                    values: vec!["North".into()],
+                    op: "is".into(),
+                }],
+                ..Default::default()
+            },
+            SingleQuerySpec {
+                model: "Finance_SM".into(),
+                measures: vec!["Total Annual Cost".into()],
+                group_by: vec!["DimRegion[Region]".into()],
+                filters: vec![FilterSpec {
+                    column: "DimRegion[Region]".into(),
+                    values: vec!["South".into()],
+                    op: "is".into(),
+                }],
+                ..Default::default()
+            },
+            SingleQuerySpec {
+                model: "Finance_SM".into(),
+                measures: vec!["Net Revenue".into()],
+                group_by: vec!["DimRegion[Region]".into()],
+                filters: vec![FilterSpec {
+                    column: "DimRegion[Region]".into(),
+                    values: vec!["South".into()],
+                    op: "is".into(),
+                }],
+                ..Default::default()
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(multi_fuse["fused_calls_saved"], 2, "check 55: 2 independent fused groups of 2 save exactly 2 calls (not 3)");
+
+    // Check 56: Fused query_batch with certified ontology synonym ("opex") projects resolved "Total Annual Cost" cleanly
+    let fused_syn = eng_ov
+        .query_batch(vec![
+            SingleQuerySpec {
+                model: "Finance_SM".into(),
+                measures: vec!["opex".into()],
+                group_by: vec!["DimRegion[Region]".into()],
+                ..Default::default()
+            },
+            SingleQuerySpec {
+                model: "Finance_SM".into(),
+                measures: vec!["Net Revenue".into()],
+                group_by: vec!["DimRegion[Region]".into()],
+                ..Default::default()
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(fused_syn["results"][0]["fused"], true, "check 56: synonym query fused");
+    assert!(
+        fused_syn["results"][0]["rows"][0].get("Total Annual Cost").is_some(),
+        "check 56: fused slot 0 retains resolved 'Total Annual Cost' for requested synonym 'opex'"
+    );
+    assert!(
+        fused_syn["results"][0]["rows"][0].get("Net Revenue").is_none(),
+        "check 56: fused slot 0 still isolates slot 1's 'Net Revenue'"
+    );
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -1235,8 +1373,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 52,
-            "suite_total": 52,
+            "suite_passed": 56,
+            "suite_total": 56,
             "discover_p50_ms": discover_ms,
             "ontology_search_ms": ont_search_ms,
             "cache_hit_ms": warm_q["elapsed_ms"],
