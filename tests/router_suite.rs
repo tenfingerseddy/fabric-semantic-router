@@ -1552,6 +1552,89 @@ async fn full_24_check_suite_and_speed_bars() {
     assert_eq!(local_s["values"], json!(["Region-B"]));
     assert_eq!(state.query_calls.load(Ordering::SeqCst), calls_pre_local, "check 64: 0 HTTP calls");
 
+    // Check 65: query pre-flight measure validation rejects typo in < 1 ms with 0 HTTP calls and suggests real measures
+    let calls_pre_bad_q = state.query_calls.load(Ordering::SeqCst);
+    let bad_m_q = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Costt".into()],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(bad_m_q["ok"], false, "check 65: unknown measure fails pre-flight");
+    let bad_m_err = bad_m_q["error"].as_str().unwrap_or("");
+    assert!(
+        bad_m_err.contains("Available measures:") && bad_m_err.contains("Total Annual Cost"),
+        "check 65: suggests real measures (got: {bad_m_err})"
+    );
+    assert_eq!(state.query_calls.load(Ordering::SeqCst), calls_pre_bad_q, "check 65: 0 wasted HTTP calls");
+
+    // Check 66: query pre-flight column validation rejects unknown group_by/filter column with 0 HTTP calls
+    let bad_c_q = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            group_by: vec!["DimRegion[NoSuchCol]".into()],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(bad_c_q["ok"], false, "check 66: unknown group_by column fails pre-flight");
+    assert!(
+        bad_c_q["error"].as_str().unwrap_or("").contains("Available columns: Region"),
+        "check 66: lists real columns on DimRegion"
+    );
+    assert_eq!(state.query_calls.load(Ordering::SeqCst), calls_pre_bad_q, "check 66: 0 wasted HTTP calls");
+
+    // Check 67: Case-insensitive query canonicalization hits dim_cache for fuzzy filter resolution & canonical DAX!
+    let ci_q = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["total annual cost".into()],
+            group_by: vec!["dimregion[region]".into()],
+            filters: vec![FilterSpec {
+                column: "dimregion[region]".into(),
+                values: vec!["region-a".into()],
+                op: "is".into(),
+            }],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(ci_q["ok"], true, "check 67: lowercase measure + column query succeeds");
+    assert_eq!(ci_q["resolved_measures"][0]["to"], "Total Annual Cost", "check 67: measure case canonicalized");
+    assert_eq!(ci_q["resolved_filters"][0]["to"], "Region-A", "check 67: lowercase dimregion[region] hits dim_cache fuzzy resolution!");
+    assert!(
+        ci_q["dax"].as_str().unwrap_or("").contains("'DimRegion'[Region]"),
+        "check 67: generated DAX uses canonical 'DimRegion'[Region]"
+    );
+
+    // Check 68: Fused query_batch with lowercase group_by ("dimregion[region]") fuses into 1 call & projects Region cleanly
+    let ci_fused = eng_a
+        .query_batch(vec![
+            SingleQuerySpec {
+                model: "Finance_SM".into(),
+                measures: vec!["total annual cost".into()],
+                group_by: vec!["dimregion[region]".into()],
+                ..Default::default()
+            },
+            SingleQuerySpec {
+                model: "Finance_SM".into(),
+                measures: vec!["Net Revenue".into()],
+                group_by: vec!["DimRegion[Region]".into()],
+                ..Default::default()
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(ci_fused["fused_calls_saved"], 1, "check 68: mixed-case same-grain batch fuses cleanly");
+    assert!(
+        ci_fused["results"][0]["rows"][0].get("Region").is_some()
+            && ci_fused["results"][0]["rows"][0].get("Total Annual Cost").is_some(),
+        "check 68: fused lowercase slot 0 projects both Region and Total Annual Cost"
+    );
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -1560,8 +1643,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 64,
-            "suite_total": 64,
+            "suite_passed": 68,
+            "suite_total": 68,
             "discover_p50_ms": discover_ms,
             "ontology_search_ms": ont_search_ms,
             "cache_hit_ms": warm_q["elapsed_ms"],

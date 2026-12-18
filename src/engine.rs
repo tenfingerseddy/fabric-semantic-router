@@ -393,45 +393,7 @@ impl RouterEngine {
         let cap = limit.clamp(1, 200);
 
         // Pre-flight table/column validation + case canonicalization (< 0.1 ms, zero wasted Fabric HTTP calls)
-        let (canon_table, canon_col) = if !schema.columns.is_empty() {
-            if let Some(cm) = schema
-                .columns
-                .iter()
-                .find(|c| c.table.eq_ignore_ascii_case(table.trim()) && c.name.eq_ignore_ascii_case(column.trim()))
-            {
-                (cm.table.clone(), cm.name.clone())
-            } else {
-                let table_cols: Vec<&str> = schema
-                    .columns
-                    .iter()
-                    .filter(|c| !c.is_hidden && c.table.eq_ignore_ascii_case(table.trim()))
-                    .map(|c| c.name.as_str())
-                    .collect();
-                if !table_cols.is_empty() {
-                    bail!(
-                        "Column '{}' not found in table '{}' of '{}'. Available columns: {}",
-                        column,
-                        table,
-                        schema.model_name,
-                        table_cols.join(", ")
-                    );
-                }
-                let avail_tables: Vec<&str> = schema
-                    .tables
-                    .iter()
-                    .filter(|t| !t.is_hidden)
-                    .map(|t| t.name.as_str())
-                    .collect();
-                bail!(
-                    "Table '{}' not found in '{}'. Available tables: {}",
-                    table,
-                    schema.model_name,
-                    avail_tables.join(", ")
-                );
-            }
-        } else {
-            (table.to_string(), column.to_string())
-        };
+        let (canon_table, canon_col) = resolve_schema_column(&schema, table, column)?;
 
         let needle_opt = search.map(str::trim).filter(|s| !s.is_empty());
 
@@ -589,13 +551,14 @@ impl RouterEngine {
                 && spec.cross_model_filter.is_none()
             {
                 let mut f_canon = spec.filters.clone();
-                f_canon.sort_by(|a, b| a.column.cmp(&b.column));
+                f_canon.sort_by_key(|a| a.column.to_lowercase());
+                let g_canon: Vec<String> = spec.group_by.iter().map(|g| g.trim().to_lowercase()).collect();
                 let key = format!(
                     "{}|{}|{}|{:?}|{}|{}",
                     spec.model.trim().to_lowercase(),
-                    spec.group_by.join(","),
+                    g_canon.join(","),
                     serde_json::to_string(&f_canon).unwrap_or_default(),
-                    spec.sort_by,
+                    spec.sort_by.as_deref().map(str::to_lowercase),
                     spec.descending,
                     spec.max_rows
                 );
@@ -650,22 +613,22 @@ impl RouterEngine {
                 .map(|(idx, orig)| {
                     let mut proj = base.clone();
                     if proj["ok"].as_bool().unwrap_or(false) {
-                        // Project only the columns and measures requested by this slot (including resolved synonyms)
-                        let mut keep: std::collections::HashSet<String> = orig
+                        // Project only the columns and measures requested by this slot (case-insensitive + resolved synonyms)
+                        let mut keep_lower: std::collections::HashSet<String> = orig
                             .measures
                             .iter()
-                            .cloned()
+                            .map(|m| m.to_lowercase())
                             .collect();
                         for m in &orig.measures {
                             if let Some(resolved) = syn_map.get(&m.to_lowercase()) {
-                                keep.insert(resolved.clone());
+                                keep_lower.insert(resolved.to_lowercase());
                             }
                         }
                         for gcol in &orig.group_by {
                             if let Ok((_, c)) = split_table_column(gcol) {
-                                keep.insert(c);
+                                keep_lower.insert(c.to_lowercase());
                             }
-                            keep.insert(gcol.clone());
+                            keep_lower.insert(gcol.to_lowercase());
                         }
                         if let Some(rows) = proj["rows"].as_array() {
                             let projected: Vec<Value> = rows
@@ -674,7 +637,7 @@ impl RouterEngine {
                                     let Some(obj) = r.as_object() else { return r.clone() };
                                     let mut out = Map::new();
                                     for (k, v) in obj {
-                                        if keep.contains(k) {
+                                        if keep_lower.contains(&k.to_lowercase()) {
                                             out.insert(k.clone(), v.clone());
                                         }
                                     }
@@ -878,6 +841,7 @@ impl RouterEngine {
             (raw_dax.trim().to_string(), format!("Executed read-only DAX against {}.", schema.model_name))
         } else {
             // Auto-resolve exact casing or unambiguous Virtual Ontology metric synonyms (e.g. "opex" -> "Total Annual Cost")
+            // and fail fast (< 0.1 ms, 0 HTTP calls) on unknown measures or columns!
             for m in &mut spec.measures {
                 if let Some(exact) = self.resolve_measure_name(&schema, m).await {
                     if exact != *m {
@@ -887,6 +851,65 @@ impl RouterEngine {
                         }
                         *m = exact;
                     }
+                } else if !schema.measures.is_empty() {
+                    let avail: Vec<&str> = schema
+                        .measures
+                        .iter()
+                        .filter(|x| !x.is_hidden)
+                        .map(|x| x.name.as_str())
+                        .collect();
+                    return json!({
+                        "ok": false,
+                        "model": schema.model_name,
+                        "error": format!(
+                            "Measure '{}' not found in '{}'. Available measures: {}",
+                            m,
+                            schema.model_name,
+                            avail.join(", ")
+                        ),
+                        "elapsed_ms": elapsed_ms(t0),
+                    });
+                }
+            }
+
+            // Pre-flight validate & case-canonicalize group_by and filter columns so fuzzy dim_cache lookups and DAX always match exact schema casing
+            for g in &mut spec.group_by {
+                if let Ok((gt, gc)) = split_table_column(g) {
+                    match resolve_schema_column(&schema, &gt, &gc) {
+                        Ok((ct, cc)) => *g = format!("{ct}[{cc}]"),
+                        Err(e) => {
+                            return json!({
+                                "ok": false,
+                                "model": schema.model_name,
+                                "error": e.to_string(),
+                                "elapsed_ms": elapsed_ms(t0),
+                            });
+                        }
+                    }
+                }
+            }
+            for f in &mut spec.filters {
+                if let Ok((ft, fc)) = split_table_column(&f.column) {
+                    match resolve_schema_column(&schema, &ft, &fc) {
+                        Ok((ct, cc)) => f.column = format!("{ct}[{cc}]"),
+                        Err(e) => {
+                            return json!({
+                                "ok": false,
+                                "model": schema.model_name,
+                                "error": e.to_string(),
+                                "elapsed_ms": elapsed_ms(t0),
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(sb) = spec.sort_by.as_mut() {
+                if let Ok((st, sc)) = split_table_column(sb) {
+                    if let Ok((ct, cc)) = resolve_schema_column(&schema, &st, &sc) {
+                        *sb = format!("{ct}[{cc}]");
+                    }
+                } else if let Some(exact) = self.resolve_measure_name(&schema, sb).await {
+                    *sb = exact;
                 }
             }
 
@@ -1664,6 +1687,46 @@ impl RouterEngine {
         res["elapsed_ms"] = json!(elapsed_ms(t0));
         Ok(res)
     }
+}
+
+fn resolve_schema_column(schema: &ModelSchema, table: &str, column: &str) -> Result<(String, String)> {
+    if schema.columns.is_empty() {
+        return Ok((table.trim().to_string(), column.trim().to_string()));
+    }
+    if let Some(cm) = schema
+        .columns
+        .iter()
+        .find(|c| c.table.eq_ignore_ascii_case(table.trim()) && c.name.eq_ignore_ascii_case(column.trim()))
+    {
+        return Ok((cm.table.clone(), cm.name.clone()));
+    }
+    let table_cols: Vec<&str> = schema
+        .columns
+        .iter()
+        .filter(|c| !c.is_hidden && c.table.eq_ignore_ascii_case(table.trim()))
+        .map(|c| c.name.as_str())
+        .collect();
+    if !table_cols.is_empty() {
+        bail!(
+            "Column '{}' not found in table '{}' of '{}'. Available columns: {}",
+            column,
+            table,
+            schema.model_name,
+            table_cols.join(", ")
+        );
+    }
+    let avail_tables: Vec<&str> = schema
+        .tables
+        .iter()
+        .filter(|t| !t.is_hidden)
+        .map(|t| t.name.as_str())
+        .collect();
+    bail!(
+        "Table '{}' not found in '{}'. Available tables: {}",
+        table,
+        schema.model_name,
+        avail_tables.join(", ")
+    );
 }
 
 fn filter_by_ws(models: Vec<ModelSchema>, ws_filter: Option<&str>) -> Vec<ModelSchema> {
