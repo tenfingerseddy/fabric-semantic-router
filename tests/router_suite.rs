@@ -1635,6 +1635,96 @@ async fn full_24_check_suite_and_speed_bars() {
         "check 68: fused lowercase slot 0 projects both Region and Total Annual Cost"
     );
 
+    // Check 69: explain pre-flight rejects bad decompose_by and bad measure with 0 wasted HTTP calls & real suggestions
+    let calls_pre_exp = state.query_calls.load(Ordering::SeqCst);
+    let bad_exp_col = eng_a
+        .explain("Finance_SM", "Total Annual Cost", vec![], vec![], Some("DimRegion[NoSuchCol]"), 5)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        bad_exp_col.contains("Available columns: Region"),
+        "check 69: bad explain decompose_by fails pre-flight with real suggestions (got: {bad_exp_col})"
+    );
+    let bad_exp_m = eng_a
+        .explain("Finance_SM", "NoSuchMeasure", vec![], vec![], None, 5)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        bad_exp_m.contains("Available measures:") && bad_exp_m.contains("Total Annual Cost"),
+        "check 69: bad explain measure suggests real measures (got: {bad_exp_m})"
+    );
+    assert_eq!(state.query_calls.load(Ordering::SeqCst), calls_pre_exp, "check 69: 0 wasted HTTP calls");
+
+    // Check 70: explain with lowercase decompose_by ("dimregion[region]") canonicalizes and returns real member names (never null!)
+    let ci_exp = eng_a
+        .explain("Finance_SM", "total annual cost", vec![], vec![], Some("dimregion[region]"), 5)
+        .await
+        .unwrap();
+    let ci_rows = ci_exp["contributors"]["rows"].as_array().unwrap();
+    assert!(!ci_rows.is_empty(), "check 70: lowercase decompose_by returns contributor rows");
+    assert!(
+        ci_rows.iter().all(|r| r["member"].as_str().map(|s| s.starts_with("Region-")).unwrap_or(false)),
+        "check 70: lowercase decompose_by extracts real member names instead of null (got: {ci_rows:?})"
+    );
+
+    // Check 71: is_blank and is_not_blank filter ops work with empty values: [] and generate exact ISBLANK DAX
+    let (dax_blank, _) = build_structured_dax(
+        fin_schema,
+        &["Total Annual Cost".into()],
+        &["DimRegion[Region]".into()],
+        &[
+            FilterSpec {
+                column: "DimRegion[Region]".into(),
+                values: vec![],
+                op: "is_blank".into(),
+            },
+            FilterSpec {
+                column: "AssetCost[CostCenter]".into(),
+                values: vec![],
+                op: "is_not_blank".into(),
+            },
+        ],
+        None,
+        None,
+        true,
+        100,
+    )
+    .unwrap();
+    assert!(
+        dax_blank.contains("FILTER(ALL('DimRegion'[Region]), ISBLANK('DimRegion'[Region]))"),
+        "check 71: is_blank generates ISBLANK DAX"
+    );
+    assert!(
+        dax_blank.contains("FILTER(ALL('AssetCost'[CostCenter]), NOT(ISBLANK('AssetCost'[CostCenter])))"),
+        "check 71: is_not_blank generates NOT(ISBLANK(...)) DAX"
+    );
+
+    // Check 72: explain pre-flight rejects bad filter/compare_filter column typos with 0 wasted HTTP calls
+    let calls_pre_exp_f = state.query_calls.load(Ordering::SeqCst);
+    let bad_exp_f = eng_a
+        .explain(
+            "Finance_SM",
+            "Total Annual Cost",
+            vec![],
+            vec![FilterSpec {
+                column: "DimRegion[BadFilterCol]".into(),
+                values: vec!["North".into()],
+                op: "is".into(),
+            }],
+            None,
+            5,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        bad_exp_f.contains("Available columns: Region"),
+        "check 72: bad compare_filter column fails pre-flight cleanly"
+    );
+    assert_eq!(state.query_calls.load(Ordering::SeqCst), calls_pre_exp_f, "check 72: 0 wasted HTTP calls");
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -1643,8 +1733,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 68,
-            "suite_total": 68,
+            "suite_passed": 72,
+            "suite_total": 72,
             "discover_p50_ms": discover_ms,
             "ontology_search_ms": ont_search_ms,
             "cache_hit_ms": warm_q["elapsed_ms"],

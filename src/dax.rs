@@ -248,6 +248,16 @@ pub fn format_dax_literal(val: &str, data_type: Option<&str>) -> String {
 /// Build a single DAX filter argument (`TREATAS` or `FILTER(ALL(...), ...)`) for a `FilterSpec`,
 /// with type-aware ISO date / numeric literals and strict operator validation.
 pub fn build_filter_expr(schema: &ModelSchema, f: &FilterSpec) -> Result<Option<String>> {
+    let op = f.op.trim().to_lowercase();
+    if matches!(op.as_str(), "is_blank" | "is_not_blank") {
+        let (t, c) = split_table_column(&f.column)?;
+        let qt = quote_table(&t);
+        return if op == "is_blank" {
+            Ok(Some(format!("FILTER(ALL({qt}[{c}]), ISBLANK({qt}[{c}]))")))
+        } else {
+            Ok(Some(format!("FILTER(ALL({qt}[{c}]), NOT(ISBLANK({qt}[{c}])))")))
+        };
+    }
     if f.values.is_empty() {
         return Ok(None);
     }
@@ -258,7 +268,6 @@ pub fn build_filter_expr(schema: &ModelSchema, f: &FilterSpec) -> Result<Option<
         .find(|cm| cm.table.eq_ignore_ascii_case(&t) && cm.name.eq_ignore_ascii_case(&c))
         .map(|cm| cm.data_type.as_str());
     let qt = quote_table(&t);
-    let op = f.op.trim().to_lowercase();
     let expr = match op.as_str() {
         "is" | "" => {
             let vals = f
@@ -319,7 +328,7 @@ pub fn build_filter_expr(schema: &ModelSchema, f: &FilterSpec) -> Result<Option<
         }
         other => {
             bail!(
-                "Unsupported filter op '{other}' on '{}'. Use one of: is, is_not, from, after, up_to, before, between, contains, starts_with.",
+                "Unsupported filter op '{other}' on '{}'. Use one of: is, is_not, from, after, up_to, before, between, contains, starts_with, is_blank, is_not_blank.",
                 f.column
             );
         }

@@ -1096,8 +1096,8 @@ impl RouterEngine {
         &self,
         model_name: &str,
         measure_name: &str,
-        filters: Vec<FilterSpec>,
-        compare_filters: Vec<FilterSpec>,
+        mut filters: Vec<FilterSpec>,
+        mut compare_filters: Vec<FilterSpec>,
         decompose_by: Option<&str>,
         top_k: usize,
     ) -> Result<Value> {
@@ -1111,8 +1111,34 @@ impl RouterEngine {
             .measures
             .iter()
             .find(|m| m.name.eq_ignore_ascii_case(&target_name))
-            .ok_or_else(|| anyhow!("Measure '{measure_name}' not found in '{}'", schema.model_name))?
+            .ok_or_else(|| {
+                let avail: Vec<&str> = schema
+                    .measures
+                    .iter()
+                    .filter(|x| !x.is_hidden)
+                    .map(|x| x.name.as_str())
+                    .collect();
+                anyhow!(
+                    "Measure '{measure_name}' not found in '{}'. Available measures: {}",
+                    schema.model_name,
+                    avail.join(", ")
+                )
+            })?
             .clone();
+
+        // Pre-flight validate & case-canonicalize filters, compare_filters, and decompose_by (0 wasted HTTP calls on typos)
+        for f in filters.iter_mut().chain(compare_filters.iter_mut()) {
+            let (ft, fc) = split_table_column(&f.column)?;
+            let (ct, cc) = resolve_schema_column(&schema, &ft, &fc)?;
+            f.column = format!("{ct}[{cc}]");
+        }
+        let canon_decompose = if let Some(col) = decompose_by.map(str::trim).filter(|s| !s.is_empty()) {
+            let (dt, dc) = split_table_column(col)?;
+            let (ct, cc) = resolve_schema_column(&schema, &dt, &dc)?;
+            Some(format!("{}[{}]", quote_table(&ct), cc))
+        } else {
+            None
+        };
 
         // 1. Re-derive current (and optional comparison) cell value in parallel
         let cell_spec = SingleQuerySpec {
@@ -1294,7 +1320,7 @@ impl RouterEngine {
             .map(|s| s.additivity == "semi_additive_time")
             .unwrap_or(false);
         if overlay_semi_additive_time {
-            if let Some(col) = decompose_by {
+            if let Some(col) = canon_decompose.as_deref() {
                 if is_time_column(&schema, col) {
                     return Ok(json!({
                         "model": schema.model_name,
@@ -1355,8 +1381,8 @@ impl RouterEngine {
 
         // 4. Single-shot parallel top-driver fan-out across candidate dimensions!
         let k = top_k.clamp(1, 25);
-        let candidates: Vec<String> = if let Some(col) = decompose_by {
-            vec![col.to_string()]
+        let candidates: Vec<String> = if let Some(col) = canon_decompose {
+            vec![col]
         } else {
             let mut ranked: Vec<(u8, String)> = schema
                 .columns

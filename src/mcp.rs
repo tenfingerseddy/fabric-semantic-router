@@ -71,7 +71,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "model": { "type": "string" },
                     "measure": { "type": "string" },
-                    "filters": { "type": "array", "items": { "type": "object" }, "description": "Current period or slice filters (supports is, is_not, from, after, up_to, before, between, contains, starts_with)." },
+                    "filters": { "type": "array", "items": { "type": "object" }, "description": "Current period or slice filters (supports is, is_not, from, after, up_to, before, between, contains, starts_with, is_blank, is_not_blank)." },
                     "compare_filters": { "type": "array", "items": { "type": "object" }, "description": "Optional baseline period filters to compute period-over-period variance drivers in one parallel call." },
                     "decompose_by": { "type": "string", "description": "Optional specific 'Table'[Column] to break down by." },
                     "top_k": { "type": "integer", "default": 5 }

@@ -1,11 +1,13 @@
 # Changelog
 
-## Unreleased
+## v0.5.0 (2026-12-19)
 
+- Fixed silent `explain` `decompose_by` bugs: added pre-flight validation and case canonicalization across `measure`, `decompose_by`, `filters`, and `compare_filters` (`0` wasted Fabric HTTP calls on typos, real measure/column suggestions, and lowercase `decompose_by` returns exact member names instead of `null`).
+- Added native `is_blank` (`ISBLANK`) and `is_not_blank` (`NOT(ISBLANK)`) filter operators in `query`, `explain`, and `cross_model_filter` (verified live on Microsoft Fabric).
 - Added pre-flight measure and column validation plus case canonicalization inside `query` and `query_batch` fusion (`0` wasted Fabric HTTP calls on typos, exact suggestions, lowercase filters hit `dim_cache` fuzzy resolution, and mixed-case same-grain batches fuse cleanly).
 - Upgraded `peek` with pre-flight table/column validation and case canonicalization (`0` wasted Fabric HTTP calls on typos, returning real available column/table suggestions).
 - Added server-side `CONTAINSSTRING` pushdown in `peek` when searching uncached or high-cardinality (truncated) columns so agents find values past the alphabetical `TOPN` cutoff without polluting `dim_cache`.
-- Expanded automated release verification suite to `68 / 68` checks (`0` clippy warnings).
+- Expanded automated release verification suite to `72 / 72` checks (`0` clippy warnings).
 
 ## v0.4.0 (2026-12-18)
 
