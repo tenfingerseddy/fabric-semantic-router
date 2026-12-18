@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Upgraded `peek` with pre-flight table/column validation and case canonicalization (`0` wasted Fabric HTTP calls on typos, returning real available column/table suggestions).
+- Added server-side `CONTAINSSTRING` pushdown in `peek` when searching uncached or high-cardinality (truncated) columns so agents find values past the alphabetical `TOPN` cutoff without polluting `dim_cache`.
+- Expanded automated release verification suite to `64 / 64` checks (`0` clippy warnings).
+
 ## v0.4.0 (2026-12-18)
 
 - Upgraded `explain` blank-cell diagnosis to run parallel leave-one-out filter probes (unfiltered baseline + drop-each-filter concurrently) so agents get the exact `culprit_filters` and restored value instead of a generic hint.

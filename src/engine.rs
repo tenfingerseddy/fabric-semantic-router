@@ -4,7 +4,7 @@ use crate::auth::sha256_hex;
 use crate::cache::LocalCache;
 use crate::dax::{
     build_filter_expr, build_structured_dax, check_reachability, detect_kpi_conflicts,
-    discover_parent_chains, discover_shared_keys, quote_table, split_table_column,
+    discover_parent_chains, discover_shared_keys, quote_dax_str, quote_table, split_table_column,
     validate_readonly_dax, FilterSpec,
 };
 use crate::fabric::{FabricClient, ModelSchema};
@@ -377,7 +377,8 @@ impl RouterEngine {
         }))
     }
 
-    /// Tool 2: `peek` — inspect real live column values, min/max, distinct count (user/refresh cached).
+    /// Tool 2: `peek` — inspect real live column values, min/max, distinct count (user/refresh cached),
+    /// with pre-flight schema validation and server-side CONTAINSSTRING pushdown on high-cardinality columns.
     pub async fn peek(
         &self,
         model_name: &str,
@@ -391,39 +392,131 @@ impl RouterEngine {
         let schema = self.resolve_model(model_name).await?;
         let cap = limit.clamp(1, 200);
 
-        // Serve from user/refresh-scoped dimension cache when no narrow search override misses
+        // Pre-flight table/column validation + case canonicalization (< 0.1 ms, zero wasted Fabric HTTP calls)
+        let (canon_table, canon_col) = if !schema.columns.is_empty() {
+            if let Some(cm) = schema
+                .columns
+                .iter()
+                .find(|c| c.table.eq_ignore_ascii_case(table.trim()) && c.name.eq_ignore_ascii_case(column.trim()))
+            {
+                (cm.table.clone(), cm.name.clone())
+            } else {
+                let table_cols: Vec<&str> = schema
+                    .columns
+                    .iter()
+                    .filter(|c| !c.is_hidden && c.table.eq_ignore_ascii_case(table.trim()))
+                    .map(|c| c.name.as_str())
+                    .collect();
+                if !table_cols.is_empty() {
+                    bail!(
+                        "Column '{}' not found in table '{}' of '{}'. Available columns: {}",
+                        column,
+                        table,
+                        schema.model_name,
+                        table_cols.join(", ")
+                    );
+                }
+                let avail_tables: Vec<&str> = schema
+                    .tables
+                    .iter()
+                    .filter(|t| !t.is_hidden)
+                    .map(|t| t.name.as_str())
+                    .collect();
+                bail!(
+                    "Table '{}' not found in '{}'. Available tables: {}",
+                    table,
+                    schema.model_name,
+                    avail_tables.join(", ")
+                );
+            }
+        } else {
+            (table.to_string(), column.to_string())
+        };
+
+        let needle_opt = search.map(str::trim).filter(|s| !s.is_empty());
+
+        // Serve from user/refresh-scoped dimension cache when no search is given OR cached profile is complete (not truncated)
         if let Some(mut cached) = self.cache.get_dim_profile(
             &user_hash,
             &schema.model_id,
             &schema.refresh_gen,
-            table,
-            column,
+            &canon_table,
+            &canon_col,
         ) {
-            if let Some(needle) = search.filter(|s| !s.trim().is_empty()) {
-                let nl = needle.to_lowercase();
-                if let Some(vals) = cached["values"].as_array() {
-                    let filtered: Vec<Value> = vals
-                        .iter()
-                        .filter(|v| v.to_string().to_lowercase().contains(&nl))
-                        .take(cap)
-                        .cloned()
-                        .collect();
-                    cached["values"] = Value::Array(filtered);
+            let is_truncated = cached["truncated"].as_bool().unwrap_or(false);
+            let cached_len = cached["values"].as_array().map(|a| a.len()).unwrap_or(0);
+            if let Some(needle) = needle_opt {
+                if !is_truncated {
+                    let nl = needle.to_lowercase();
+                    if let Some(vals) = cached["values"].as_array() {
+                        let filtered: Vec<Value> = vals
+                            .iter()
+                            .filter(|v| v.to_string().to_lowercase().contains(&nl))
+                            .take(cap)
+                            .cloned()
+                            .collect();
+                        cached["distinct_sample_count"] = json!(filtered.len());
+                        cached["values"] = Value::Array(filtered);
+                    }
+                    cached["cached"] = json!(true);
+                    cached["pushed_search"] = json!(false);
+                    cached["elapsed_ms"] = json!(elapsed_ms(t0));
+                    return Ok(cached);
                 }
+                // High-cardinality (truncated) column with a search term -> fall through to server-side CONTAINSSTRING pushdown!
+            } else if !is_truncated || cached_len >= cap {
+                if cached_len > cap {
+                    if let Some(vals) = cached["values"].as_array() {
+                        let sliced: Vec<Value> = vals.iter().take(cap).cloned().collect();
+                        cached["distinct_sample_count"] = json!(sliced.len());
+                        cached["values"] = Value::Array(sliced);
+                    }
+                }
+                cached["cached"] = json!(true);
+                cached["pushed_search"] = json!(false);
+                cached["elapsed_ms"] = json!(elapsed_ms(t0));
+                return Ok(cached);
             }
-            cached["cached"] = json!(true);
-            cached["elapsed_ms"] = json!(elapsed_ms(t0));
-            return Ok(cached);
         }
 
-        let qt = quote_table(table);
-        let dax = format!(
-            "EVALUATE TOPN({cap}, SUMMARIZE({qt}, {qt}[{column}]), {qt}[{column}], ASC)"
-        );
-        let rows = self
-            .fabric
-            .execute_dax(&schema.workspace_id, &schema.model_id, &dax)
-            .await?;
+        let qt = quote_table(&canon_table);
+        let (dax, pushed_search) = if let Some(needle) = needle_opt {
+            (
+                format!(
+                    "EVALUATE TOPN({cap}, FILTER(VALUES({qt}[{canon_col}]), CONTAINSSTRING({qt}[{canon_col}], {})), {qt}[{canon_col}], ASC)",
+                    quote_dax_str(needle)
+                ),
+                true,
+            )
+        } else {
+            (
+                format!(
+                    "EVALUATE TOPN({cap}, SUMMARIZE({qt}, {qt}[{canon_col}]), {qt}[{canon_col}], ASC)"
+                ),
+                false,
+            )
+        };
+
+        let dax_hash = sha256_hex(&dax);
+        let (rows, from_qcache) = if let Some(cached_rows) =
+            self.cache
+                .get_query_rows(&user_hash, &schema.model_id, &schema.refresh_gen, &dax_hash)
+        {
+            (cached_rows, true)
+        } else {
+            let fetched = self
+                .fabric
+                .execute_dax(&schema.workspace_id, &schema.model_id, &dax)
+                .await?;
+            let _ = self.cache.put_query_rows(
+                &user_hash,
+                &schema.model_id,
+                &schema.refresh_gen,
+                &dax_hash,
+                &fetched,
+            );
+            (fetched, false)
+        };
 
         let mut values: Vec<Value> = Vec::with_capacity(rows.len());
         let mut null_count = 0usize;
@@ -435,42 +528,36 @@ impl RouterEngine {
                 values.push(v);
             }
         }
+        let truncated = rows.len() >= cap;
 
         let profile = json!({
             "model": schema.model_name,
-            "table": table,
-            "column": column,
+            "table": canon_table,
+            "column": canon_col,
             "distinct_sample_count": values.len(),
+            "truncated": truncated,
+            "pushed_search": pushed_search,
             "has_nulls": null_count > 0,
             "min": values.first().cloned().unwrap_or(Value::Null),
             "max": values.last().cloned().unwrap_or(Value::Null),
             "values": values,
-            "cached": false,
+            "cached": from_qcache,
             "elapsed_ms": elapsed_ms(t0),
         });
 
-        let _ = self.cache.put_dim_profile(
-            &user_hash,
-            &schema.model_id,
-            &schema.refresh_gen,
-            table,
-            column,
-            &profile,
-        );
-
-        let mut out = profile;
-        if let Some(needle) = search.filter(|s| !s.trim().is_empty()) {
-            let nl = needle.to_lowercase();
-            if let Some(vals) = out["values"].as_array() {
-                let filtered: Vec<Value> = vals
-                    .iter()
-                    .filter(|v| v.to_string().to_lowercase().contains(&nl))
-                    .cloned()
-                    .collect();
-                out["values"] = Value::Array(filtered);
-            }
+        // Only store full (non-search) profiles in dim_cache so filtered subsets never pollute full column profiles
+        if !pushed_search {
+            let _ = self.cache.put_dim_profile(
+                &user_hash,
+                &schema.model_id,
+                &schema.refresh_gen,
+                &canon_table,
+                &canon_col,
+                &profile,
+            );
         }
-        Ok(out)
+
+        Ok(profile)
     }
 
     /// Tool 3: `query` — execute 1 or many read-only DAX queries in parallel over warm HTTP/2

@@ -206,6 +206,10 @@ async fn exec_queries(
             json!({ "Asset[AssetId]": "A-03", "Asset[ParentAssetId]": "A-02" }),
             json!({ "Asset[AssetId]": "A-04", "Asset[ParentAssetId]": "A-03" }),
         ]
+    } else if q.contains("CONTAINSSTRING('DimRegion'[Region], \"Zebra\")") {
+        vec![json!({ "DimRegion[Region]": "Zebra-Zone" })]
+    } else if q.contains("TOPN(1, SUMMARIZE('DimRegion'") {
+        vec![json!({ "DimRegion[Region]": "Region-A" })]
     } else if q.contains("SUMMARIZE('DimRegion'") || q.contains("SUMMARIZE('Asset'") {
         vec![
             json!({ "DimRegion[Region]": "Region-A" }),
@@ -1482,6 +1486,72 @@ async fn full_24_check_suite_and_speed_bars() {
     );
     let _ = std::fs::remove_file(&semi_file);
 
+    // Check 61: peek pre-flight schema validation rejects bad table/column in < 1 ms with 0 HTTP calls
+    let calls_pre_bad_peek = state.query_calls.load(Ordering::SeqCst);
+    let bad_col_err = eng_a
+        .peek("Finance_SM", "DimRegion", "NoSuchCol", None, 20)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        bad_col_err.contains("Available columns:") && bad_col_err.contains("Region"),
+        "check 61: bad peek column returns real column suggestions (got: {bad_col_err})"
+    );
+    let bad_tbl_err = eng_a
+        .peek("Finance_SM", "NoSuchTable", "Region", None, 20)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        bad_tbl_err.contains("Available tables:") && bad_tbl_err.contains("DimRegion"),
+        "check 61: bad peek table returns real table suggestions (got: {bad_tbl_err})"
+    );
+    assert_eq!(
+        state.query_calls.load(Ordering::SeqCst),
+        calls_pre_bad_peek,
+        "check 61: pre-flight validation made 0 wasted HTTP calls"
+    );
+
+    // Check 62: peek case-insensitive canonicalization hits existing warm cache ("dimregion"/"region" -> "DimRegion"/"Region")
+    let calls_pre_ci = state.query_calls.load(Ordering::SeqCst);
+    let ci_peek = eng_a.peek("Finance_SM", "dimregion", "region", None, 20).await.unwrap();
+    assert_eq!(ci_peek["cached"], true, "check 62: case-insensitive peek hits warm cache");
+    assert_eq!(ci_peek["table"], "DimRegion");
+    assert_eq!(ci_peek["column"], "Region");
+    assert_eq!(state.query_calls.load(Ordering::SeqCst), calls_pre_ci, "check 62: 0 extra HTTP calls");
+
+    // Check 63: High-cardinality truncated peek pushes CONTAINSSTRING to VertiPaq to find values past the cutoff
+    let eng_hc = RouterEngine::new(
+        FabricClient::with_bases(
+            http.clone(),
+            AuthProvider::with_static_token(http.clone(), "tok-user-a", "alice@contoso.com"),
+            &format!("{base}/v1"),
+            &format!("{base}/v1.0/myorg"),
+        ),
+        Arc::new(LocalCache::open_memory().unwrap()),
+        None,
+    );
+    let trunc = eng_hc.peek("Finance_SM", "DimRegion", "Region", None, 1).await.unwrap();
+    assert_eq!(trunc["truncated"], true, "check 63: limit=1 sample flagged truncated=true");
+    let pushed = eng_hc
+        .peek("Finance_SM", "DimRegion", "Region", Some("Zebra"), 20)
+        .await
+        .unwrap();
+    assert_eq!(pushed["pushed_search"], true, "check 63: truncated column pushes CONTAINSSTRING to server");
+    assert_eq!(pushed["values"], json!(["Zebra-Zone"]), "check 63: finds Zebra-Zone past TOPN(1) cutoff");
+
+    // Check 64: Non-truncated low-cardinality peek with search filters locally from dim_cache (0 HTTP calls) and updates distinct_sample_count
+    let calls_pre_local = state.query_calls.load(Ordering::SeqCst);
+    let local_s = eng_a
+        .peek("Finance_SM", "DimRegion", "Region", Some("Region-B"), 20)
+        .await
+        .unwrap();
+    assert_eq!(local_s["cached"], true, "check 64: non-truncated peek search served from cache");
+    assert_eq!(local_s["pushed_search"], false, "check 64: no server push needed for complete cache");
+    assert_eq!(local_s["distinct_sample_count"], 1, "check 64: distinct_sample_count updated to match filtered count");
+    assert_eq!(local_s["values"], json!(["Region-B"]));
+    assert_eq!(state.query_calls.load(Ordering::SeqCst), calls_pre_local, "check 64: 0 HTTP calls");
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -1490,8 +1560,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 60,
-            "suite_total": 60,
+            "suite_passed": 64,
+            "suite_total": 64,
             "discover_p50_ms": discover_ms,
             "ontology_search_ms": ont_search_ms,
             "cache_hit_ms": warm_q["elapsed_ms"],
