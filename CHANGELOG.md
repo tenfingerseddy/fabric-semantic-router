@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Made `resolve_model` governance-aware under `--ontology`: partial model name matches now route to the highest-trust model (`certified` > `promoted` > `working` > `deprecated`) instead of alphabetical order, and querying a `deprecated` model attaches a clear warning.
+- Added pre-flight `sort_by` projection validation in `build_structured_dax` (`0` wasted Fabric HTTP calls when `sort_by` references an unprojected measure or column) and cleaned up plain-English statements for zero-value ops (`is_blank`, `is_not_blank`).
+- Expanded automated release verification suite to `76 / 76` checks (`0` clippy warnings).
+
 ## v0.5.0 (2026-12-19)
 
 - Fixed silent `explain` `decompose_by` bugs: added pre-flight validation and case canonicalization across `measure`, `decompose_by`, `filters`, and `compare_filters` (`0` wasted Fabric HTTP calls on typos, real measure/column suggestions, and lowercase `decompose_by` returns exact member names instead of `null`).

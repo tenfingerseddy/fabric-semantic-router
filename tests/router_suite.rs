@@ -1725,6 +1725,113 @@ async fn full_24_check_suite_and_speed_bars() {
     );
     assert_eq!(state.query_calls.load(Ordering::SeqCst), calls_pre_exp_f, "check 72: 0 wasted HTTP calls");
 
+    // Check 73: resolve_model partial match prefers certified model (Operations_SM) over alphabetically earlier working model (Finance_SM)
+    let cert_route = eng_ov
+        .query_batch(vec![SingleQuerySpec {
+            model: "_SM".into(),
+            measures: vec!["Utilization %".into()],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(
+        cert_route["model"], "Operations_SM",
+        "check 73: partial '_SM' routes to certified Operations_SM instead of alphabetically earlier working Finance_SM"
+    );
+
+    // Check 74: Querying a deprecated model under --ontology attaches a clear deprecation warning
+    let mut dep_ov = overlay.clone();
+    for m in &mut dep_ov.models {
+        if m.name == "Finance_SM" {
+            m.status = "deprecated".into();
+        }
+    }
+    let dep_file = ont_dir.join("deprecated_overlay.v1.json");
+    std::fs::write(&dep_file, serde_json::to_string_pretty(&dep_ov).unwrap()).unwrap();
+    let eng_dep = RouterEngine::new(
+        FabricClient::with_bases(
+            http.clone(),
+            AuthProvider::with_static_token(http.clone(), "tok-user-a", "alice@contoso.com"),
+            &format!("{base}/v1"),
+            &format!("{base}/v1.0/myorg"),
+        ),
+        Arc::new(LocalCache::open_memory().unwrap()),
+        None,
+    )
+    .with_ontology_path(Some(dep_file.clone()));
+    let dep_q = eng_dep
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert!(
+        dep_q["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("marked deprecated")),
+        "check 74: querying deprecated model attaches deprecation warning"
+    );
+    let _ = std::fs::remove_file(&dep_file);
+
+    // Check 75: sort_by pre-flight guard rejects unprojected measure/column with 0 wasted HTTP calls, allows projected sort_by
+    let calls_pre_sort = state.query_calls.load(Ordering::SeqCst);
+    let bad_sort_m = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            group_by: vec!["DimRegion[Region]".into()],
+            sort_by: Some("Net Revenue".into()),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(bad_sort_m["ok"], false, "check 75: unprojected sort_by measure rejected pre-flight");
+    assert!(
+        bad_sort_m["error"].as_str().unwrap_or("").contains("must also appear in measures"),
+        "check 75: actionable sort_by measure error"
+    );
+    let bad_sort_c = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            group_by: vec!["DimRegion[Region]".into()],
+            sort_by: Some("AssetCost[CostCenter]".into()),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(bad_sort_c["ok"], false, "check 75: unprojected sort_by column rejected pre-flight");
+    assert!(
+        bad_sort_c["error"].as_str().unwrap_or("").contains("must also appear in group_by"),
+        "check 75: actionable sort_by column error"
+    );
+    assert_eq!(state.query_calls.load(Ordering::SeqCst), calls_pre_sort, "check 75: 0 wasted HTTP calls");
+
+    // Check 76: Plain-English statement for is_blank omits empty [] brackets
+    let (_, blank_stmt) = build_structured_dax(
+        fin_schema,
+        &["Total Annual Cost".into()],
+        &["DimRegion[Region]".into()],
+        &[FilterSpec {
+            column: "DimRegion[Region]".into(),
+            values: vec![],
+            op: "is_blank".into(),
+        }],
+        None,
+        Some("DimRegion[Region]"),
+        false,
+        100,
+    )
+    .unwrap();
+    assert!(
+        blank_stmt.contains("where DimRegion[Region] is_blank.") && !blank_stmt.contains("[]"),
+        "check 76: clean plain-English statement for is_blank without [] (got: {blank_stmt})"
+    );
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -1733,8 +1840,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 72,
-            "suite_total": 72,
+            "suite_passed": 76,
+            "suite_total": 76,
             "discover_p50_ms": discover_ms,
             "ontology_search_ms": ont_search_ms,
             "cache_hit_ms": warm_q["elapsed_ms"],

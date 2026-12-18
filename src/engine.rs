@@ -234,6 +234,18 @@ impl RouterEngine {
         Ok(schemas)
     }
 
+    async fn ontology_model_status(&self, model_id: &str) -> Option<String> {
+        let ont = if self.ontology_path.is_some() {
+            self.current_ontology(false).await.ok()?
+        } else {
+            self.ontology_state.read().await.as_ref().map(|(o, _)| o.clone())?
+        };
+        ont.models
+            .iter()
+            .find(|m| m.model_id.eq_ignore_ascii_case(model_id))
+            .map(|m| m.status.clone())
+    }
+
     async fn resolve_model(&self, model_name: &str) -> Result<ModelSchema> {
         let models = self.ensure_catalog(false, None).await?;
         let needle = model_name.trim().to_lowercase();
@@ -243,11 +255,38 @@ impl RouterEngine {
         {
             return Ok(m.clone());
         }
-        if let Some(m) = models
+        let mut partial: Vec<&ModelSchema> = models
             .iter()
-            .find(|m| m.model_name.to_lowercase().contains(&needle))
-        {
-            return Ok(m.clone());
+            .filter(|m| m.model_name.to_lowercase().contains(&needle))
+            .collect();
+        if !partial.is_empty() {
+            if partial.len() > 1 {
+                if let Some(ont) = if self.ontology_path.is_some() {
+                    self.current_ontology(false).await.ok()
+                } else {
+                    self.ontology_state.read().await.as_ref().map(|(o, _)| o.clone())
+                } {
+                    let rank = |mid: &str| -> u8 {
+                        ont.models
+                            .iter()
+                            .find(|om| om.model_id.eq_ignore_ascii_case(mid))
+                            .map(|om| match om.status.as_str() {
+                                "certified" => 0,
+                                "promoted" => 1,
+                                "working" => 2,
+                                "deprecated" => 3,
+                                _ => 2,
+                            })
+                            .unwrap_or(2)
+                    };
+                    partial.sort_by(|a, b| {
+                        rank(&a.model_id)
+                            .cmp(&rank(&b.model_id))
+                            .then((&a.workspace_name, &a.model_name).cmp(&(&b.workspace_name, &b.model_name)))
+                    });
+                }
+            }
+            return Ok(partial[0].clone());
         }
         let avail: Vec<_> = models.iter().map(|m| m.model_name.as_str()).collect();
         bail!("Model '{model_name}' not found. Available live models: {}", avail.join(", "))
@@ -801,6 +840,14 @@ impl RouterEngine {
         };
 
         let mut warnings = Vec::new();
+        if let Some(status) = self.ontology_model_status(&schema.model_id).await {
+            if status == "deprecated" {
+                warnings.push(format!(
+                    "Model '{}' is marked deprecated in the Virtual Ontology; prefer a certified model if available.",
+                    schema.model_name
+                ));
+            }
+        }
         let mut resolved_filters: Vec<Value> = Vec::new();
         let mut resolved_measures: Vec<Value> = Vec::new();
         let (dax, statement) = if let Some(raw_dax) = spec.dax.as_deref() {

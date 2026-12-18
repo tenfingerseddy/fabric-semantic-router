@@ -373,9 +373,26 @@ pub fn build_structured_dax(
     let sort_expr = if let Some(sb) = sort_by {
         if sb.contains('[') {
             let (t, c) = split_table_column(sb)?;
+            let in_group = group_by.iter().any(|g| {
+                split_table_column(g)
+                    .map(|(gt, gc)| gt.eq_ignore_ascii_case(&t) && gc.eq_ignore_ascii_case(&c))
+                    .unwrap_or(false)
+            });
+            if !in_group {
+                bail!(
+                    "sort_by column '{sb}' must also appear in group_by (DAX ORDER BY requires projected columns)."
+                );
+            }
             format!("{}[{}]", quote_table(&t), c)
         } else {
-            format!("[{sb}]")
+            let in_measures = measures.iter().any(|m| m.eq_ignore_ascii_case(sb.trim()));
+            if !in_measures {
+                bail!(
+                    "sort_by measure '{sb}' must also appear in measures: [{}].",
+                    measures.join(", ")
+                );
+            }
+            format!("[{}]", sb.trim())
         }
     } else {
         format!("[{}]", measures[0])
@@ -395,7 +412,13 @@ pub fn build_structured_dax(
     if !filters.is_empty() {
         let ftxt = filters
             .iter()
-            .map(|f| format!("{} {} [{}]", f.column, f.op, f.values.join(", ")))
+            .map(|f| {
+                if f.values.is_empty() {
+                    format!("{} {}", f.column, f.op)
+                } else {
+                    format!("{} {} [{}]", f.column, f.op, f.values.join(", "))
+                }
+            })
             .collect::<Vec<_>>()
             .join(" and ");
         stmt.push_str(&format!(" where {ftxt}"));
