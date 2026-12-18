@@ -11,26 +11,26 @@ pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "discover",
-            "description": "Search all live Microsoft Fabric workspaces and Semantic Models (<2 ms local SQLite FTS5). Returns models, measures (with auto-detected additive/ratio safety), auto-linked shared keys, parent chains, and cross-model KPI formula conflicts.",
+            "description": "Search live Fabric workspaces/models (<2 ms FTS5), measures (with additive flags), shared keys, and KPI conflicts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Optional search words (e.g. 'margin', 'cost', 'customer')." },
-                    "workspace": { "type": "string", "description": "Optional workspace name or ID filter." },
-                    "refresh": { "type": "boolean", "default": false, "description": "Set true to re-sync live metadata from Fabric." }
+                    "query": { "type": "string" },
+                    "workspace": { "type": "string" },
+                    "refresh": { "type": "boolean", "default": false }
                 }
             }
         },
         {
             "name": "peek",
-            "description": "Inspect real distinct values, min/max, and nulls of a live column before querying so filters never guess spellings. Cached per user and model refresh.",
+            "description": "Inspect real distinct values of a column (with server-side search pushdown on large columns).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "model": { "type": "string" },
                     "table": { "type": "string" },
                     "column": { "type": "string" },
-                    "search": { "type": "string", "description": "Optional substring filter on real column values." },
+                    "search": { "type": "string" },
                     "limit": { "type": "integer", "default": 50 }
                 },
                 "required": ["model", "table", "column"]
@@ -38,42 +38,35 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "query",
-            "description": "Run 1 or a parallel batch (queries: [...]) of safe, read-only queries across live Semantic Models over warm HTTP/2. Supports structured slices (measures, group_by, filters, top, sort_by) OR full read-only EVALUATE DAX. Enforces native VertiPaq RLS, blocks illegal ratio SUMs, checks active joins, dedupes in-flight calls, and caches per user+refresh.",
+            "description": "Run 1 or up to 12 parallel read-only queries (structured measures/group_by/filters/cross_model_filter OR raw EVALUATE DAX) with same-grain fusion, RLS, and ratio guards.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "model": { "type": "string" },
-                    "dax": { "type": "string", "description": "Optional raw read-only EVALUATE/DEFINE DAX query." },
+                    "dax": { "type": "string" },
                     "measures": { "type": "array", "items": { "type": "string" } },
                     "group_by": { "type": "array", "items": { "type": "string" } },
-                    "filters": { "type": "array", "items": { "type": "object" } },
-                    "cross_model_filter": {
-                        "type": "object",
-                        "description": "Optional cross-model key join or cyclic-safe multi-hop chain expansion (from_model, table, key_column, target_column, optional parent_column + start_id + max_hops) pushed via TREATAS."
-                    },
+                    "filters": { "type": "array", "items": { "type": "object" }, "description": "Filter ops: is, is_not, from, after, up_to, before, between, contains, starts_with, is_blank, is_not_blank." },
+                    "cross_model_filter": { "type": "object" },
                     "top": { "type": "integer" },
                     "sort_by": { "type": "string" },
                     "descending": { "type": "boolean", "default": true },
                     "max_rows": { "type": "integer", "default": 500 },
-                    "queries": {
-                        "type": "array",
-                        "description": "Optional batch of up to 12 queries executed concurrently across models.",
-                        "items": { "type": "object" }
-                    }
+                    "queries": { "type": "array", "items": { "type": "object" } }
                 }
             }
         },
         {
             "name": "explain",
-            "description": "Single-shot parallel root-cause explanation of a live measure: ranks top additive drivers (or period-over-period variance drivers when compare_filters is passed), refuses non-additive splits (by DAX, name, or sum-of-parts math), and diagnoses why a cell is blank.",
+            "description": "Single-shot parallel top-drivers, YoY variance (compare_filters), non-additive refusal, and leave-one-out blank diagnosis.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "model": { "type": "string" },
                     "measure": { "type": "string" },
-                    "filters": { "type": "array", "items": { "type": "object" }, "description": "Current period or slice filters (supports is, is_not, from, after, up_to, before, between, contains, starts_with, is_blank, is_not_blank)." },
-                    "compare_filters": { "type": "array", "items": { "type": "object" }, "description": "Optional baseline period filters to compute period-over-period variance drivers in one parallel call." },
-                    "decompose_by": { "type": "string", "description": "Optional specific 'Table'[Column] to break down by." },
+                    "filters": { "type": "array", "items": { "type": "object" } },
+                    "compare_filters": { "type": "array", "items": { "type": "object" } },
+                    "decompose_by": { "type": "string" },
                     "top_k": { "type": "integer", "default": 5 }
                 },
                 "required": ["model", "measure"]
@@ -81,35 +74,35 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "ontology_search",
-            "description": "Search the open Virtual Ontology (models, concepts, metrics, links) and synonyms in < 2 ms via local SQLite FTS5.",
+            "description": "Search Virtual Ontology models, concepts, metrics, links, and synonyms (<2 ms FTS5).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Business term, synonym, or concept to search." },
-                    "kind": { "type": "string", "enum": ["model", "concept", "metric", "link"], "description": "Optional filter by ontology collection." },
+                    "query": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["model", "concept", "metric", "link"] },
                     "limit": { "type": "integer", "default": 20 }
                 }
             }
         },
         {
             "name": "ontology_resolve",
-            "description": "Deterministically resolve a business term or synonym to its canonical Virtual Ontology metric or concept, preferring certified items and flagging conflicts.",
+            "description": "Resolve a business term or synonym to its certified Virtual Ontology metric or concept.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "term": { "type": "string", "description": "Business term or synonym to resolve." },
-                    "kind": { "type": "string", "enum": ["metric", "concept"], "description": "Optional filter by metric or concept." }
+                    "term": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["metric", "concept"] }
                 },
                 "required": ["term"]
             }
         },
         {
             "name": "ontology_lineage",
-            "description": "Inspect full provenance, model bindings, DAX/schema hashes, additivity safety, and verified cross-model links for any Virtual Ontology metric or concept.",
+            "description": "Inspect provenance, model bindings, safety, and links for an ontology metric or concept.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id_or_name": { "type": "string", "description": "Ontology ID (e.g. 'metric.net_revenue') or display name." }
+                    "id_or_name": { "type": "string" }
                 },
                 "required": ["id_or_name"]
             }
@@ -155,7 +148,7 @@ pub async fn handle_rpc(engine: &RouterEngine, req: &Value) -> Option<Value> {
                     "result": {
                         "content": [{
                             "type": "text",
-                            "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                            "text": serde_json::to_string(&payload).unwrap_or_default()
                         }]
                     }
                 }),

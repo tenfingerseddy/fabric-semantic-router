@@ -376,12 +376,15 @@ impl RouterEngine {
                         let effective_additive = ov_safety
                             .map(|om| om.safety.additivity == "additive")
                             .unwrap_or(x.additive);
-                        json!({
+                        let mut mobj = json!({
                             "name": x.name,
                             "table": x.table,
                             "additive": effective_additive,
-                            "description": x.description,
-                        })
+                        });
+                        if !x.description.trim().is_empty() {
+                            mobj["description"] = json!(x.description);
+                        }
+                        mobj
                     })
                     .collect();
                 let mut item = json!({
@@ -1431,7 +1434,7 @@ impl RouterEngine {
         let candidates: Vec<String> = if let Some(col) = canon_decompose {
             vec![col]
         } else {
-            let mut ranked: Vec<(u8, String)> = schema
+            let mut ranked: Vec<(u8, String, String)> = schema
                 .columns
                 .iter()
                 .filter(|c| {
@@ -1447,19 +1450,62 @@ impl RouterEngine {
                 })
                 .filter_map(|c| {
                     let col = format!("{}[{}]", quote_table(&c.table), c.name);
-                    if overlay_semi_additive_time && is_time_column(&schema, &col) {
+                    if (overlay_semi_additive_time || !compare_filters.is_empty()) && is_time_column(&schema, &col) {
                         return None;
                     }
                     if !check_reachability(&schema, std::slice::from_ref(&measure.name), std::slice::from_ref(&col)).is_empty() {
                         return None;
                     }
-                    // Prefer dimension tables over fact table columns
-                    let prio = if !c.table.eq_ignore_ascii_case(&measure.table) { 0 } else { 1 };
-                    Some((prio, col))
+                    let nl = c.name.to_lowercase();
+                    let is_dim = !c.table.eq_ignore_ascii_case(&measure.table);
+                    let is_exec = matches!(
+                        nl.as_str(),
+                        "region"
+                            | "category"
+                            | "segment"
+                            | "channel"
+                            | "country"
+                            | "state"
+                            | "department"
+                            | "brand"
+                            | "subcategory"
+                            | "division"
+                            | "type"
+                            | "status"
+                            | "group"
+                            | "group_name"
+                    );
+                    let is_high_card_name = nl.ends_with("name") && !nl.contains("month") && !nl.contains("day");
+                    let prio = match (is_dim, is_exec, is_high_card_name) {
+                        (true, true, _) => 0,
+                        (true, false, false) => 1,
+                        (false, true, _) => 2,
+                        (true, false, true) => 3,
+                        _ => 4,
+                    };
+                    Some((prio, c.table.to_lowercase(), col))
                 })
                 .collect();
-            ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-            let mut cols: Vec<String> = ranked.into_iter().map(|(_, c)| c).take(4).collect();
+            ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+            // Pick 1 best executive dimension per distinct table first so one table never starves others
+            let mut cols: Vec<String> = Vec::with_capacity(4);
+            let mut used_tables: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (_, tbl, col) in &ranked {
+                if cols.len() >= 4 {
+                    break;
+                }
+                if used_tables.insert(tbl.clone()) {
+                    cols.push(col.clone());
+                }
+            }
+            for (_, _, col) in ranked {
+                if cols.len() >= 4 {
+                    break;
+                }
+                if !cols.contains(&col) {
+                    cols.push(col);
+                }
+            }
             if cols.is_empty() {
                 if let Some(c) = schema.columns.iter().find(|c| !c.is_hidden) {
                     cols.push(format!("{}[{}]", quote_table(&c.table), c.name));

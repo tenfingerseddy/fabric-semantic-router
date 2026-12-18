@@ -1832,6 +1832,52 @@ async fn full_24_check_suite_and_speed_bars() {
         "check 76: clean plain-English statement for is_blank without [] (got: {blank_stmt})"
     );
 
+    // Check 77: MCP tools/call emits compact single-line JSON (zero pretty-print indentation token bloat)
+    let compact_rpc = handle_rpc(
+        &eng_a,
+        &json!({"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"discover","arguments":{"query":"cost"}}}),
+    )
+    .await
+    .unwrap();
+    let compact_txt = compact_rpc["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!compact_txt.contains("\n  "), "check 77: MCP tool response uses compact single-line JSON");
+
+    // Check 78: explain diverse executive dimension selection prefers DimRegion[Region] across tables
+    let div_exp = eng_a
+        .explain("Finance_SM", "Total Annual Cost", vec![], vec![], None, 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        div_exp["contributors"]["dimension"], "'DimRegion'[Region]",
+        "check 78: explain selects executive dimension 'DimRegion'[Region]"
+    );
+
+    // Check 79: Period-over-period explain (compare_filters) excludes Date/Time columns from variance candidates
+    let yoy_no_time = eng_a
+        .explain(
+            "Finance_SM",
+            "Total Annual Cost",
+            vec![FilterSpec {
+                column: "AssetCost[Year]".into(),
+                values: vec!["2025".into()],
+                op: "is".into(),
+            }],
+            vec![FilterSpec {
+                column: "AssetCost[Year]".into(),
+                values: vec!["2024".into()],
+                op: "is".into(),
+            }],
+            None,
+            5,
+        )
+        .await
+        .unwrap();
+    let var_dim = yoy_no_time["variance_drivers"]["dimension"].as_str().unwrap_or("");
+    assert!(
+        !var_dim.to_lowercase().contains("date") && !var_dim.to_lowercase().contains("year"),
+        "check 79: YoY variance explain excludes time columns and picks business dimension (got: {var_dim})"
+    );
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -1840,8 +1886,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 76,
-            "suite_total": 76,
+            "suite_passed": 79,
+            "suite_total": 79,
             "discover_p50_ms": discover_ms,
             "ontology_search_ms": ont_search_ms,
             "cache_hit_ms": warm_q["elapsed_ms"],
