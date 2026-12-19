@@ -1878,6 +1878,42 @@ async fn full_24_check_suite_and_speed_bars() {
         "check 79: YoY variance explain excludes time columns and picks business dimension (got: {var_dim})"
     );
 
+    // Check 80: discover includes compact columns_by_table on Turn 1 (zero extra INFO.VIEW.COLUMNS() round-trips!)
+    let fin_disc = eng_a.discover_filtered(None, None, Some("Finance_SM"), false).await.unwrap();
+    assert_eq!(fin_disc["model_count"], 1, "check 80: model filter narrows discover to 1 model");
+    assert_eq!(
+        fin_disc["models"][0]["columns_by_table"]["DimRegion"],
+        json!(["Region"]),
+        "check 80: discover exposes DimRegion columns directly on Turn 1"
+    );
+    assert!(
+        fin_disc["models"][0]["columns_by_table"]["AssetCost"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("TxnDate")),
+        "check 80: discover exposes AssetCost columns including TxnDate"
+    );
+
+    // Check 81: discover omits empty boilerplate arrays (matches, ontology_matches, auto_parent_chains, kpi_conflicts)
+    assert!(fin_disc.get("matches").is_none(), "check 81: empty matches omitted");
+    assert!(fin_disc.get("ontology_matches").is_none(), "check 81: empty ontology_matches omitted");
+    assert!(fin_disc.get("kpi_conflicts").is_none(), "check 81: filtered single-model discover omits cross-model boilerplate");
+
+    // Check 82: clean query response omits empty warnings, resolved_filters, resolved_measures, and null bridged_from
+    let clean_q = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(clean_q["ok"], true, "check 82: clean query ok");
+    assert!(clean_q.get("warnings").is_none(), "check 82: empty warnings omitted");
+    assert!(clean_q.get("resolved_filters").is_none(), "check 82: empty resolved_filters omitted");
+    assert!(clean_q.get("resolved_measures").is_none(), "check 82: empty resolved_measures omitted");
+    assert!(clean_q.get("bridged_from").is_none(), "check 82: null bridged_from omitted");
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -1886,8 +1922,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 79,
-            "suite_total": 79,
+            "suite_passed": 82,
+            "suite_total": 82,
             "discover_p50_ms": discover_ms,
             "ontology_search_ms": ont_search_ms,
             "cache_hit_ms": warm_q["elapsed_ms"],

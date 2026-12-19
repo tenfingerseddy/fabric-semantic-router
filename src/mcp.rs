@@ -11,12 +11,13 @@ pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "discover",
-            "description": "Search live Fabric workspaces/models (<2 ms FTS5), measures (with additive flags), shared keys, and KPI conflicts.",
+            "description": "Search live Fabric workspaces/models (<2 ms FTS5), tables+columns, measures (with additive flags), shared keys, and KPI conflicts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
                     "workspace": { "type": "string" },
+                    "model": { "type": "string" },
                     "refresh": { "type": "boolean", "default": false }
                 }
             }
@@ -172,9 +173,10 @@ async fn dispatch_tool(engine: &RouterEngine, name: &str, args: Value) -> Result
     match name {
         "discover" => {
             engine
-                .discover(
+                .discover_filtered(
                     args["query"].as_str(),
                     args["workspace"].as_str(),
+                    args["model"].as_str(),
                     args["refresh"].as_bool().unwrap_or(false),
                 )
                 .await

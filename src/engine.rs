@@ -299,6 +299,18 @@ impl RouterEngine {
         workspace: Option<&str>,
         refresh: bool,
     ) -> Result<Value> {
+        self.discover_filtered(query, workspace, None, refresh).await
+    }
+
+    /// Filtered `discover` supporting optional `model` narrowing and compact `columns_by_table`
+    /// so AI agents see visible table/column names on Turn 1 without extra `INFO.VIEW.COLUMNS()` calls.
+    pub async fn discover_filtered(
+        &self,
+        query: Option<&str>,
+        workspace: Option<&str>,
+        model_filter: Option<&str>,
+        refresh: bool,
+    ) -> Result<Value> {
         let t0 = Instant::now();
         let user_hash = self.fabric.auth().user_hash().await?;
         let mut models = self.ensure_catalog(refresh, workspace).await?;
@@ -333,6 +345,16 @@ impl RouterEngine {
         let parent_chains = discover_parent_chains(&models);
         let kpi_conflicts = detect_kpi_conflicts(&models);
 
+        let model_needle = model_filter.map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
+        let display_models: Vec<&ModelSchema> = models
+            .iter()
+            .filter(|m| match &model_needle {
+                Some(n) => m.model_name.to_lowercase().contains(n) || m.model_id.to_lowercase() == *n,
+                None => true,
+            })
+            .collect();
+        let col_cap = if model_needle.is_some() || display_models.len() == 1 { 64 } else { 14 };
+
         let hits = if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
             self.cache.search_fts(&user_hash, q, 25)?
         } else {
@@ -348,7 +370,7 @@ impl RouterEngine {
             Vec::new()
         };
 
-        let compact_models: Vec<Value> = models
+        let compact_models: Vec<Value> = display_models
             .iter()
             .map(|m| {
                 let om_opt = overlay
@@ -360,6 +382,17 @@ impl RouterEngine {
                     .filter(|t| !t.is_hidden)
                     .map(|t| t.name.as_str())
                     .collect();
+                let mut cols_by_table: std::collections::BTreeMap<&str, Vec<&str>> =
+                    std::collections::BTreeMap::new();
+                for c in &m.columns {
+                    if c.is_hidden || c.name.starts_with("RowNumber-") {
+                        continue;
+                    }
+                    let entry = cols_by_table.entry(c.table.as_str()).or_default();
+                    if entry.len() < col_cap {
+                        entry.push(c.name.as_str());
+                    }
+                }
                 let visible_measures: Vec<Value> = m
                     .measures
                     .iter()
@@ -392,6 +425,7 @@ impl RouterEngine {
                     "workspace": m.workspace_name,
                     "refresh_gen": m.refresh_gen,
                     "tables": visible_tables,
+                    "columns_by_table": cols_by_table,
                     "measure_count": visible_measures.len(),
                     "measures": visible_measures,
                     "relationship_count": m.relationships.len(),
@@ -406,17 +440,28 @@ impl RouterEngine {
             })
             .collect();
 
-        Ok(json!({
+        let mut out = json!({
             "model_count": compact_models.len(),
             "ontology_loaded": overlay.is_some(),
             "models": compact_models,
-            "matches": hits,
-            "ontology_matches": ontology_matches,
-            "auto_shared_keys": shared_keys,
-            "auto_parent_chains": parent_chains,
-            "kpi_conflicts": kpi_conflicts,
             "elapsed_ms": elapsed_ms(t0),
-        }))
+        });
+        if !hits.is_empty() {
+            out["matches"] = json!(hits);
+        }
+        if !ontology_matches.is_empty() {
+            out["ontology_matches"] = json!(ontology_matches);
+        }
+        if !shared_keys.is_empty() && model_needle.is_none() {
+            out["auto_shared_keys"] = json!(shared_keys);
+        }
+        if !parent_chains.is_empty() && model_needle.is_none() {
+            out["auto_parent_chains"] = json!(parent_chains);
+        }
+        if !kpi_conflicts.is_empty() && model_needle.is_none() {
+            out["kpi_conflicts"] = json!(kpi_conflicts);
+        }
+        Ok(out)
     }
 
     /// Tool 2: `peek` — inspect real live column values, min/max, distinct count (user/refresh cached),
@@ -1067,7 +1112,7 @@ impl RouterEngine {
             self.cache
                 .get_query_rows(&user_hash, &schema.model_id, &schema.refresh_gen, &dax_hash)
         {
-            return json!({
+            let mut resp = json!({
                 "ok": true,
                 "blocked": false,
                 "model": schema.model_name,
@@ -1078,11 +1123,21 @@ impl RouterEngine {
                 "deduped": false,
                 "row_count": rows.len(),
                 "rows": rows,
-                "resolved_filters": resolved_filters,
-                "resolved_measures": resolved_measures,
-                "warnings": warnings,
                 "elapsed_ms": elapsed_ms(t0),
             });
+            if let Some(bf) = bridged_from {
+                resp["bridged_from"] = json!(bf);
+            }
+            if !resolved_filters.is_empty() {
+                resp["resolved_filters"] = json!(resolved_filters);
+            }
+            if !resolved_measures.is_empty() {
+                resp["resolved_measures"] = json!(resolved_measures);
+            }
+            if !warnings.is_empty() {
+                resp["warnings"] = json!(warnings);
+            }
+            return resp;
         }
 
         // 2. Live execution with in-flight deduplication
@@ -1121,23 +1176,32 @@ impl RouterEngine {
             &capped,
         );
 
-        json!({
+        let mut resp = json!({
             "ok": true,
             "blocked": false,
             "model": schema.model_name,
             "workspace": schema.workspace_name,
-            "bridged_from": bridged_from,
             "statement": statement,
             "dax": dax,
             "cached": false,
             "deduped": deduped,
             "row_count": capped.len(),
             "rows": capped,
-            "resolved_filters": resolved_filters,
-            "resolved_measures": resolved_measures,
-            "warnings": warnings,
             "elapsed_ms": elapsed_ms(t0),
-        })
+        });
+        if let Some(bf) = bridged_from {
+            resp["bridged_from"] = json!(bf);
+        }
+        if !resolved_filters.is_empty() {
+            resp["resolved_filters"] = json!(resolved_filters);
+        }
+        if !resolved_measures.is_empty() {
+            resp["resolved_measures"] = json!(resolved_measures);
+        }
+        if !warnings.is_empty() {
+            resp["warnings"] = json!(warnings);
+        }
+        resp
     }
 
     /// Tool 4: `explain` — single-shot parallel top-drivers breakdown, period-over-period variance

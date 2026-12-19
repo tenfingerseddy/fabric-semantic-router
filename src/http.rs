@@ -61,9 +61,10 @@ async fn http_discover(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let eng = scoped_engine(&eng, &headers);
-    eng.discover(
+    eng.discover_filtered(
         body["query"].as_str(),
         body["workspace"].as_str(),
+        body["model"].as_str(),
         body["refresh"].as_bool().unwrap_or(false),
     )
     .await

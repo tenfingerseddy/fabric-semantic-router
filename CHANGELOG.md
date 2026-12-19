@@ -2,12 +2,14 @@
 
 ## Unreleased
 
+- Added compact `columns_by_table` (skipping hidden and internal `RowNumber-*` columns) and optional `model` filtering to `discover` (MCP + HTTP `/v1/discover`) so AI agents see real table/column names on Turn 1 without extra `INFO.VIEW.COLUMNS()` round-trips.
+- Stripped empty JSON boilerplate keys (`matches`, `ontology_matches`, `warnings`, `resolved_filters`, `resolved_measures`, `bridged_from`) from clean `discover` and `query` responses to reduce LLM context tokens.
 - Added reusable live Microsoft Fabric speed & fidelity benchmark harness (`bench/live_bench.py` + `bench/README.md`) to compare serial Power BI REST calls against `fabric-semantic-router` (cold & warm) on any live workspace.
 - Upgraded `explain` auto-dimension selection to prioritize diverse executive dimensions across distinct tables (`Region`, `Category`, `Segment`, `Channel`) over high-cardinality `*Name` columns, and to exclude `Date`/`Time` columns during period-over-period (`compare_filters`) variance attribution.
 - Switched MCP `tools/call` output to compact single-line JSON and trimmed verbose schema descriptions + empty fields in `discover` to cut LLM token overhead.
 - Made `resolve_model` governance-aware under `--ontology`: partial model name matches now route to the highest-trust model (`certified` > `promoted` > `working` > `deprecated`) instead of alphabetical order, and querying a `deprecated` model attaches a clear warning.
 - Added pre-flight `sort_by` projection validation in `build_structured_dax` (`0` wasted Fabric HTTP calls when `sort_by` references an unprojected measure or column) and cleaned up plain-English statements for zero-value ops (`is_blank`, `is_not_blank`).
-- Expanded automated release verification suite to `79 / 79` checks (`0` clippy warnings).
+- Expanded automated release verification suite to `82 / 82` checks (`0` clippy warnings).
 
 ## v0.5.0 (2026-12-19)
 
