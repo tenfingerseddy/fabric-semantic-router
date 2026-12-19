@@ -12,7 +12,10 @@ use axum::{
 use fabric_semantic_router::{
     auth::AuthProvider,
     cache::LocalCache,
-    dax::{build_structured_dax, detect_kpi_conflicts, validate_readonly_dax, FilterSpec},
+    dax::{
+        build_filter_expr, build_structured_dax, detect_kpi_conflicts, format_dax_literal,
+        is_non_additive, validate_readonly_dax, FilterSpec,
+    },
     engine::{bfs_chain_ids, CrossModelFilter, RouterEngine, SingleQuerySpec},
     fabric::{extract_pbi_error_message, ColumnMeta, FabricClient, MeasureMeta, ModelSchema, TableMeta},
     http::build_router,
@@ -2156,6 +2159,158 @@ async fn full_24_check_suite_and_speed_bars() {
         "check 94: overlay reload invalidates CompiledSpotlight cache so new synonym 'zebrafuel' matches immediately"
     );
 
+    // Check 95: FilterSpec JSON coercion accepts numbers, booleans, scalars, and singular "value" alias via MCP
+    let coerced_rpc = handle_rpc(
+        &eng_a,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 95,
+            "method": "tools/call",
+            "params": {
+                "name": "query",
+                "arguments": {
+                    "model": "Finance_SM",
+                    "measures": ["Total Annual Cost"],
+                    "filters": [
+                        { "column": "AssetCost[Year]", "values": [2025] },
+                        { "column": "DimRegion[Region]", "value": "Region-A" }
+                    ]
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let coerced_payload: Value =
+        serde_json::from_str(coerced_rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        coerced_payload["ok"], true,
+        "check 95: numeric [2025] and singular 'value' filter deserialize and execute cleanly via MCP"
+    );
+    let bool_f: FilterSpec =
+        serde_json::from_value(json!({"column": "Dim[IsActive]", "values": [true]})).unwrap();
+    assert_eq!(bool_f.values, vec!["true"], "check 95: boolean [true] coerced cleanly");
+    let scalar_f: FilterSpec =
+        serde_json::from_value(json!({"column": "AssetCost[Year]", "values": 2025})).unwrap();
+    assert_eq!(scalar_f.values, vec!["2025"], "check 95: scalar integer coerced cleanly");
+
+    // Check 96: ISO DateTime timestamps from peek format cleanly as DAX DATE() / DATE()+TIME()
+    assert_eq!(
+        format_dax_literal("2025-01-15T00:00:00", Some("DateTime")),
+        "DATE(2025, 1, 15)",
+        "check 96: peek midnight ISO timestamp converts to DATE(Y, M, D)"
+    );
+    assert_eq!(
+        format_dax_literal("2025-01-15T00:00:00Z", Some("DateTime")),
+        "DATE(2025, 1, 15)",
+        "check 96: UTC midnight ISO timestamp converts to DATE(Y, M, D)"
+    );
+    assert_eq!(
+        format_dax_literal("2025-01-15T14:30:00", Some("DateTime")),
+        "DATE(2025, 1, 15) + TIME(14, 30, 0)",
+        "check 96: non-midnight ISO timestamp converts to DATE() + TIME()"
+    );
+
+    // Check 97: Boolean column DAX literals emit bare TRUE()/FALSE() instead of quoted strings
+    let mut bool_schema = fin_schema.clone();
+    bool_schema.columns.push(ColumnMeta {
+        table: "DimRegion".into(),
+        name: "IsActive".into(),
+        data_type: "Boolean".into(),
+        description: String::new(),
+        is_hidden: false,
+        is_key: false,
+    });
+    let bool_expr = build_filter_expr(
+        &bool_schema,
+        &FilterSpec {
+            column: "DimRegion[IsActive]".into(),
+            values: vec!["true".into()],
+            op: "is".into(),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        bool_expr, "TREATAS({TRUE()}, 'DimRegion'[IsActive])",
+        "check 97: Boolean column emits TRUE() literal in TREATAS"
+    );
+    assert_eq!(
+        format_dax_literal("false", Some("Boolean")),
+        "FALSE()",
+        "check 97: Boolean false emits FALSE()"
+    );
+
+    // Check 98: not_contains and ends_with text filter ops generate exact valid DAX
+    let nc_expr = build_filter_expr(
+        fin_schema,
+        &FilterSpec {
+            column: "DimRegion[Region]".into(),
+            values: vec!["Test".into(), "Demo".into()],
+            op: "not_contains".into(),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        nc_expr,
+        "FILTER(ALL('DimRegion'[Region]), NOT(CONTAINSSTRING('DimRegion'[Region], \"Test\")) && NOT(CONTAINSSTRING('DimRegion'[Region], \"Demo\")))",
+        "check 98: not_contains AND-combines NOT(CONTAINSSTRING(...))"
+    );
+    let ew_expr = build_filter_expr(
+        fin_schema,
+        &FilterSpec {
+            column: "DimRegion[Region]".into(),
+            values: vec!["-A".into()],
+            op: "ends_with".into(),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        ew_expr,
+        "FILTER(ALL('DimRegion'[Region]), RIGHT('DimRegion'[Region], LEN(\"-A\")) = \"-A\")",
+        "check 98: ends_with emits RIGHT(..., LEN(...)) predicate"
+    );
+
+    // Check 99: detect_kpi_conflicts ignores Power BI masked empty expressions (0 false positives on read-only REST)
+    let mut masked_models = dup_expr_models.clone();
+    masked_models[1].measures[0].expression = String::new();
+    let masked_confs = detect_kpi_conflicts(&masked_models);
+    assert!(
+        masked_confs.is_empty(),
+        "check 99: masked empty DAX expression on read-only model must not trigger false-positive KPI conflict"
+    );
+
+    // Check 100: Statistical/ranking DAX functions flagged non-additive + lowercase sort_by canonicalized
+    assert!(
+        is_non_additive("Cost Volatility", "STDEV.P(AssetCost[Amount])", ""),
+        "check 100: STDEV.P auto-flagged non-additive"
+    );
+    assert!(
+        is_non_additive("Cost Rank", "RANKX(ALL(DimRegion[Region]), [Total Annual Cost])", ""),
+        "check 100: RANKX auto-flagged non-additive"
+    );
+    assert!(
+        is_non_additive("Return Variance", "VAR.S(AssetCost[Amount])", ""),
+        "check 100: VAR.S auto-flagged non-additive"
+    );
+    let (canon_sort_dax, _) = build_structured_dax(
+        fin_schema,
+        &["Total Annual Cost".into()],
+        &["DimRegion[Region]".into()],
+        &[],
+        Some(5),
+        Some("total annual cost"),
+        true,
+        100,
+    )
+    .unwrap();
+    assert!(
+        canon_sort_dax.contains("ORDER BY [Total Annual Cost] DESC"),
+        "check 100: build_structured_dax canonicalizes lowercase sort_by measure casing (got: {canon_sort_dax})"
+    );
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -2164,8 +2319,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 94,
-            "suite_total": 94,
+            "suite_passed": 100,
+            "suite_total": 100,
             "vector_spotlight_ms": warm_vec_ms,
             "scale_1500_field_ms": scale_1500_ms,
             "discover_p50_ms": discover_ms,

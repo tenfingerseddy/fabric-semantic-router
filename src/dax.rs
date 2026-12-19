@@ -9,14 +9,38 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FilterSpec {
     pub column: String, // e.g. "Asset[Region]" or "'Asset'[Region]"
-    #[serde(default)]
+    #[serde(default, alias = "value", deserialize_with = "deserialize_filter_values")]
     pub values: Vec<String>,
     #[serde(default = "default_op")]
-    pub op: String, // is | is_not
+    pub op: String, // is | is_not | from | after | up_to | before | between | contains | not_contains | starts_with | ends_with | is_blank | is_not_blank
 }
 
 fn default_op() -> String {
     "is".to_string()
+}
+
+fn json_scalar_to_string(v: serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(if b { "true".into() } else { "false".into() }),
+        serde_json::Value::Null => None,
+        other => Some(other.to_string()),
+    }
+}
+
+/// Accept `["2025"]`, `[2025]`, `[true]`, `"North"`, `2025`, or `true` so AI agents never trip
+/// on strict JSON string typing in filter payloads.
+fn deserialize_filter_values<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Array(arr) => Ok(arr.into_iter().filter_map(json_scalar_to_string).collect()),
+        scalar => Ok(json_scalar_to_string(scalar).into_iter().collect()),
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -65,6 +89,12 @@ pub fn is_non_additive(name: &str, expression: &str, format_string: &str) -> boo
         "MAXX(",
         "MEDIAN(",
         "PERCENTILE",
+        "STDEV",
+        "VAR.S(",
+        "VAR.P(",
+        "VARX.",
+        "RANKX(",
+        "GEOMEAN",
     ] {
         if u.contains(kw) {
             return true;
@@ -215,25 +245,59 @@ fn can_reach(adj: &HashMap<&str, Vec<&str>>, start: &str, target: &str) -> bool 
     false
 }
 
-/// Format a filter value as a valid DAX literal based on ISO date pattern or column dataType.
-/// Fixes Power BI TREATAS type mismatches on integer Year / numeric / Date columns.
+/// Format a filter value as a valid DAX literal based on ISO date/timestamp pattern or column dataType.
+/// Fixes Power BI TREATAS/FILTER type mismatches on Date, DateTime (including `peek`'s `T00:00:00`
+/// timestamps), Boolean (`TRUE()`/`FALSE()`), and numeric columns.
 pub fn format_dax_literal(val: &str, data_type: Option<&str>) -> String {
     let trimmed = val.trim();
-    // ISO date YYYY-MM-DD -> DATE(Y, M, D)
-    let parts: Vec<&str> = trimmed.split('-').collect();
-    if parts.len() == 3 && parts[0].len() == 4 && parts[1].len() == 2 && parts[2].len() == 2 {
-        if let (Ok(y), Ok(m), Ok(d)) = (
-            parts[0].parse::<u32>(),
-            parts[1].parse::<u32>(),
-            parts[2].parse::<u32>(),
-        ) {
-            if (1..=12).contains(&m) && (1..=31).contains(&d) {
-                return format!("DATE({y}, {m}, {d})");
+    // ISO date `YYYY-MM-DD` or ISO timestamp `YYYY-MM-DDTHH:MM:SS[...]` -> DATE(Y, M, D) [+ TIME(H, M, S)]
+    if trimmed.len() >= 10 {
+        let bytes = trimmed.as_bytes();
+        let is_iso_prefix = bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && (trimmed.len() == 10 || bytes[10] == b'T' || bytes[10] == b't' || bytes[10] == b' ');
+        if is_iso_prefix {
+            if let (Ok(y), Ok(m), Ok(d)) = (
+                trimmed[0..4].parse::<u32>(),
+                trimmed[5..7].parse::<u32>(),
+                trimmed[8..10].parse::<u32>(),
+            ) {
+                if (1..=12).contains(&m) && (1..=31).contains(&d) {
+                    if trimmed.len() == 10 {
+                        return format!("DATE({y}, {m}, {d})");
+                    }
+                    let rest = trimmed[11..].trim_end_matches('Z').trim_end_matches('z');
+                    let time_part = rest.split('.').next().unwrap_or("");
+                    let tparts: Vec<&str> = time_part.split(':').collect();
+                    if tparts.len() == 3 {
+                        if let (Ok(hh), Ok(mm), Ok(ss)) = (
+                            tparts[0].parse::<u32>(),
+                            tparts[1].parse::<u32>(),
+                            tparts[2].parse::<u32>(),
+                        ) {
+                            if hh <= 23 && mm <= 59 && ss <= 59 {
+                                if hh == 0 && mm == 0 && ss == 0 {
+                                    return format!("DATE({y}, {m}, {d})");
+                                }
+                                return format!("DATE({y}, {m}, {d}) + TIME({hh}, {mm}, {ss})");
+                            }
+                        }
+                    }
+                }
             }
         }
     }
     if let Some(dt) = data_type {
         let dl = dt.to_lowercase();
+        if matches!(dl.as_str(), "boolean" | "bool" | "true/false") {
+            let vl = trimmed.to_lowercase();
+            if matches!(vl.as_str(), "true" | "1" | "yes") {
+                return "TRUE()".to_string();
+            }
+            if matches!(vl.as_str(), "false" | "0" | "no") {
+                return "FALSE()".to_string();
+            }
+        }
         let is_num = matches!(
             dl.as_str(),
             "int64" | "integer" | "double" | "decimal" | "currency" | "whole number"
@@ -314,6 +378,15 @@ pub fn build_filter_expr(schema: &ModelSchema, f: &FilterSpec) -> Result<Option<
                 .join(" || ");
             format!("FILTER(ALL({qt}[{c}]), {preds})")
         }
+        "not_contains" => {
+            let preds = f
+                .values
+                .iter()
+                .map(|v| format!("NOT(CONTAINSSTRING({qt}[{c}], {}))", quote_dax_str(v)))
+                .collect::<Vec<_>>()
+                .join(" && ");
+            format!("FILTER(ALL({qt}[{c}]), {preds})")
+        }
         "starts_with" => {
             let preds = f
                 .values
@@ -326,9 +399,21 @@ pub fn build_filter_expr(schema: &ModelSchema, f: &FilterSpec) -> Result<Option<
                 .join(" || ");
             format!("FILTER(ALL({qt}[{c}]), {preds})")
         }
+        "ends_with" => {
+            let preds = f
+                .values
+                .iter()
+                .map(|v| {
+                    let qv = quote_dax_str(v);
+                    format!("RIGHT({qt}[{c}], LEN({qv})) = {qv}")
+                })
+                .collect::<Vec<_>>()
+                .join(" || ");
+            format!("FILTER(ALL({qt}[{c}]), {preds})")
+        }
         other => {
             bail!(
-                "Unsupported filter op '{other}' on '{}'. Use one of: is, is_not, from, after, up_to, before, between, contains, starts_with, is_blank, is_not_blank.",
+                "Unsupported filter op '{other}' on '{}'. Use one of: is, is_not, from, after, up_to, before, between, contains, not_contains, starts_with, ends_with, is_blank, is_not_blank.",
                 f.column
             );
         }
@@ -385,14 +470,13 @@ pub fn build_structured_dax(
             }
             format!("{}[{}]", quote_table(&t), c)
         } else {
-            let in_measures = measures.iter().any(|m| m.eq_ignore_ascii_case(sb.trim()));
-            if !in_measures {
+            let Some(exact_m) = measures.iter().find(|m| m.eq_ignore_ascii_case(sb.trim())) else {
                 bail!(
                     "sort_by measure '{sb}' must also appear in measures: [{}].",
                     measures.join(", ")
                 );
-            }
-            format!("[{}]", sb.trim())
+            };
+            format!("[{exact_m}]")
         }
     } else {
         format!("[{}]", measures[0])
@@ -505,10 +589,14 @@ pub fn detect_kpi_conflicts(models: &[ModelSchema]) -> Vec<KpiConflict> {
     }
     let mut conflicts = Vec::new();
     for (_, (original, defs)) in by_name {
-        if defs.len() < 2 {
+        let visible_defs: Vec<KpiDefinition> = defs
+            .into_iter()
+            .filter(|d| !d.expression.trim().is_empty())
+            .collect();
+        if visible_defs.len() < 2 {
             continue;
         }
-        let norm_exprs: HashSet<String> = defs
+        let norm_exprs: HashSet<String> = visible_defs
             .iter()
             .map(|d| {
                 d.expression
@@ -521,7 +609,7 @@ pub fn detect_kpi_conflicts(models: &[ModelSchema]) -> Vec<KpiConflict> {
         if norm_exprs.len() > 1 {
             conflicts.push(KpiConflict {
                 measure_name: original,
-                definitions: defs,
+                definitions: visible_defs,
             });
         }
     }

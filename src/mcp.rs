@@ -47,7 +47,7 @@ pub fn tool_definitions() -> Value {
                     "dax": { "type": "string" },
                     "measures": { "type": "array", "items": { "type": "string" } },
                     "group_by": { "type": "array", "items": { "type": "string" } },
-                    "filters": { "type": "array", "items": { "type": "object" }, "description": "Filter ops: is, is_not, from, after, up_to, before, between, contains, starts_with, is_blank, is_not_blank." },
+                    "filters": { "type": "array", "items": { "type": "object" }, "description": "Filter ops: is, is_not, from, after, up_to, before, between, contains, not_contains, starts_with, ends_with, is_blank, is_not_blank." },
                     "cross_model_filter": { "type": "object" },
                     "top": { "type": "integer" },
                     "sort_by": { "type": "string" },

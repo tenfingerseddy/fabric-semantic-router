@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Added flexible JSON filter value coercion (`FilterSpec.values` now accepts JSON integers, floats, booleans, scalars, and the singular `"value"` alias) so AI agents never fail deserialization when filtering numeric years (`[2025]`) or booleans (`[true]`).
+- Fixed DAX literal formatting for ISO `DateTime` timestamps returned by `peek` (`"2025-01-15T00:00:00"` -> `DATE(2025, 1, 15)`, non-midnight -> `DATE(...) + TIME(...)`) and Boolean columns (`TRUE()` / `FALSE()` instead of quoted text strings).
+- Added native `not_contains` (`NOT(CONTAINSSTRING(...))`) and `ends_with` (`RIGHT(..., LEN(...))`) text filter operators, expanded non-additive DAX guards to cover statistical/ranking functions (`STDEV`, `VAR.S`, `VAR.P`, `VARX`, `RANKX`, `GEOMEAN`), and canonicalized lowercase `sort_by` measures in `build_structured_dax`.
+- Eliminated false-positive `detect_kpi_conflicts` alerts when Power BI masks `Measure.Expression` as empty for read-only REST users.
+- Expanded automated release verification suite to `100 / 100` checks (`0` clippy warnings).
+
 ## v0.6.0 (2026-12-19)
 
 - Added cached in-memory pre-compiled `CompiledSpotlight` vector engine (keyed per user, model refresh generation, and Virtual Ontology fingerprint) eliminating re-tokenization and base64 decode overhead on repeated `discover(query)` calls (`< 1 ms` warm lookup; `50`-model / `1,500`-field scan in `<= 3 ms`).
