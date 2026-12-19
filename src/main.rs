@@ -48,11 +48,14 @@ enum Cmd {
         #[arg(long = "draft-ontology")]
         draft_ontology: Option<PathBuf>,
     },
-    /// Export the Virtual Ontology to an open standard format (stateless, zero raw rows).
+    /// Export the Virtual Ontology or a model Vector Spotlight index (stateless, zero raw rows).
     Export {
-        /// Target format (currently: ossie).
+        /// Target format: ossie (Apache Ossie YAML) or spotlight (g476.vector-spotlight.v1 JSON).
         #[arg(long, default_value = "ossie")]
         format: String,
+        /// Model name (required when --format spotlight).
+        #[arg(long)]
+        model: Option<String>,
         #[arg(long)]
         refresh: bool,
     },
@@ -143,9 +146,18 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
-        Some(Cmd::Export { format, refresh }) => {
+        Some(Cmd::Export { format, model, refresh }) => {
+            if format.eq_ignore_ascii_case("spotlight") {
+                let m = model.ok_or_else(|| anyhow::anyhow!("--model <NAME> is required for --format spotlight"))?;
+                if refresh {
+                    let _ = engine.ensure_catalog(true, cli.workspace.as_deref()).await?;
+                }
+                let out = engine.export_spotlight(&m).await?;
+                println!("{}", serde_json::to_string(&out)?);
+                return Ok(());
+            }
             if !format.eq_ignore_ascii_case("ossie") {
-                bail!("Unsupported export format '{format}'. Supported formats: ossie");
+                bail!("Unsupported export format '{format}'. Supported formats: ossie, spotlight");
             }
             let ont = engine.current_ontology(refresh).await?;
             print!("{}", ontology::export_ossie_yaml(&ont));

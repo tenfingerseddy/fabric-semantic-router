@@ -6,3 +6,4 @@ pub mod fabric;
 pub mod http;
 pub mod mcp;
 pub mod ontology;
+pub mod vector;

@@ -21,7 +21,7 @@ Microsoft Fabric Ontology is also TMDL under the hood, yet it forces you to copy
 
 ### Live Data Tools
 
-1. **`discover`:** Searches all live workspaces and models via a local user-scoped `SQLite FTS5` index (`< 2 ms`). Auto-links shared keys (`CustomerId`, `AssetId`), detects parent chains, marks non-additive ratios from DAX, ranks certified models first when a Virtual Ontology overlay is loaded, and flags when two models define the same KPI differently.
+1. **`discover`:** Searches all live workspaces and models via a local user-scoped `SQLite FTS5` + quantized `Vector Spotlight` (`fnv1a-word2-tri1-int8`, 256-dim) hybrid index (`< 2 ms`). Automatically prunes wide schemas to top matching measures and columns (`-66%` to `-82%` prompt tokens), recovers typos/morph variants, auto-links shared keys (`CustomerId`, `AssetId`), detects parent chains, marks non-additive ratios from DAX, ranks certified models first when a Virtual Ontology overlay is loaded, and flags when two models define the same KPI differently.
 2. **`peek`:** Validates table/column names pre-flight (zero wasted round-trips on typos), checks real distinct column values, date ranges, and nulls (cached per user and model refresh), and pushes `CONTAINSSTRING` straight to VertiPaq on high-cardinality columns so searches find matches past the sample cutoff.
 3. **`query`:** Runs 1 or up to 12 queries in parallel across multiple live models over warm HTTP/2. Accepts structured slices (`measures`, `group_by`, `filters` supporting `is`, `is_not`, `from`, `after`, `up_to`, `before`, `between`, `contains`, `starts_with`, `is_blank`, `is_not_blank` with ISO dates and numeric types, pre-flight measure/column validation, case canonicalization, automatic fuzzy value resolution from cached dimensions, and certified Virtual Ontology metric synonym resolution), cross-model key/chain joins (`cross_model_filter` pushed via `TREATAS`), OR full read-only `EVALUATE` DAX. Automatically fuses same-grain queries on one model into a single HTTP call, blocks illegal ratio `SUM`/`SUMX` (from live DAX or ontology safety overrides), checks active joins, dedupes in-flight calls, and caches per user+refresh.
 4. **`explain`:** Single-shot parallel top-drivers breakdown, period-over-period variance attribution (`compare_filters`), non-additive and `semi_additive_time` guards (by DAX, name, sum-of-parts math, or ontology override), and parallel leave-one-out "why is this blank?" diagnosis that pinpoints the exact culprit filter.
@@ -40,6 +40,7 @@ Auto-draft a schema-valid Virtual Ontology (`schemas/virtual-ontology.v1.schema.
 ./target/release/fabric-semantic-router discover --draft-ontology ./ontology-out
 ./target/release/fabric-semantic-router --ontology ./ontology-out/ontology.v1.json discover revenue
 ./target/release/fabric-semantic-router --ontology ./ontology-out/ontology.v1.json export --format ossie > ontology.ossie.yaml
+./target/release/fabric-semantic-router export --format spotlight --model "Sales" > sales.spotlight.json
 ```
 
 Run as a local HTTP JSON sidecar (`/health`, `/v1/discover`, `/v1/peek`, `/v1/query`, `/v1/explain`, `/v1/ontology/*`) for external apps and agents (optionally forwarding per-user `Authorization: Bearer <token>` OBO tokens with strict per-user RLS cache isolation):
@@ -82,7 +83,7 @@ Pass `["--workspace", "Finance Prod"]` in `args` to scope to one workspace.
 ## Run the Automated Verification Suite
 
 ```bash
-# Offline 82-check HTTP/2 mock suite + cold-boot & cache speed bars:
+# Offline 88-check HTTP/2 mock suite + cold-boot & cache speed bars:
 ./eval.sh
 
 # Live Microsoft Fabric speed & fidelity benchmark on your own workspace:

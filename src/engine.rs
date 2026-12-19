@@ -9,6 +9,7 @@ use crate::dax::{
 };
 use crate::fabric::{FabricClient, ModelSchema};
 use crate::ontology::{self, MetricSafety, VirtualOntology};
+use crate::vector;
 use anyhow::{anyhow, bail, Result};
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -355,13 +356,18 @@ impl RouterEngine {
             .collect();
         let col_cap = if model_needle.is_some() || display_models.len() == 1 { 64 } else { 14 };
 
-        let hits = if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
-            self.cache.search_fts(&user_hash, q, 25)?
+        let query_clean = query.map(str::trim).filter(|s| !s.is_empty());
+        let mut hits: Vec<Value> = if let Some(q) = query_clean {
+            self.cache
+                .search_fts(&user_hash, q, 25)?
+                .into_iter()
+                .map(|h| json!(h))
+                .collect()
         } else {
             Vec::new()
         };
         let ontology_matches = if overlay.is_some() {
-            if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
+            if let Some(q) = query_clean {
                 self.cache.search_ontology_fts(q, None, 15)?
             } else {
                 Vec::new()
@@ -370,33 +376,98 @@ impl RouterEngine {
             Vec::new()
         };
 
+        // Hybrid FTS5 + Vector Spotlight: prune schemas to top matching measures/columns and recover typo/morph hits
+        let mut seen_hit_keys: std::collections::HashSet<String> = hits
+            .iter()
+            .map(|h| {
+                format!(
+                    "{}|{}|{}",
+                    h["model_name"].as_str().unwrap_or("").to_lowercase(),
+                    h["table_name"].as_str().unwrap_or("").to_lowercase(),
+                    h["object_name"].as_str().unwrap_or("").to_lowercase()
+                )
+            })
+            .collect();
+        let mut vector_hits: Vec<vector::SpotlightHit> = Vec::new();
+        let mut pruned_by_model: std::collections::HashMap<String, vector::PrunedModelView> =
+            std::collections::HashMap::new();
+        if let Some(q) = query_clean {
+            for m in &display_models {
+                let (pruned, vhits) = vector::prune_model_for_query(m, overlay.as_ref(), q, 6, 12);
+                pruned_by_model.insert(m.model_id.clone(), pruned);
+                vector_hits.extend(vhits);
+            }
+            vector_hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+            for vh in vector_hits.into_iter().take(15) {
+                let key = format!(
+                    "{}|{}|{}",
+                    vh.model_name.to_lowercase(),
+                    vh.table_name.to_lowercase(),
+                    vh.object_name.to_lowercase()
+                );
+                if seen_hit_keys.insert(key) {
+                    hits.push(json!({
+                        "model_name": vh.model_name,
+                        "workspace_name": vh.workspace_name,
+                        "object_kind": vh.object_kind,
+                        "table_name": vh.table_name,
+                        "object_name": vh.object_name,
+                        "description": vh.description,
+                        "matched_by": "vector_spotlight",
+                        "score": vh.score,
+                    }));
+                }
+            }
+        }
+
+        let include_cols = model_needle.is_some() || query_clean.is_some() || display_models.len() == 1;
         let compact_models: Vec<Value> = display_models
             .iter()
             .map(|m| {
                 let om_opt = overlay
                     .as_ref()
                     .and_then(|o| o.models.iter().find(|om| om.model_id.eq_ignore_ascii_case(&m.model_id)));
+                let pruned_opt = pruned_by_model.get(&m.model_id);
                 let visible_tables: Vec<&str> = m
                     .tables
                     .iter()
                     .filter(|t| !t.is_hidden)
                     .map(|t| t.name.as_str())
                     .collect();
-                let mut cols_by_table: std::collections::BTreeMap<&str, Vec<&str>> =
+                let mut cols_by_table: std::collections::BTreeMap<String, Vec<String>> =
                     std::collections::BTreeMap::new();
-                for c in &m.columns {
-                    if c.is_hidden || c.name.starts_with("RowNumber-") {
-                        continue;
-                    }
-                    let entry = cols_by_table.entry(c.table.as_str()).or_default();
-                    if entry.len() < col_cap {
-                        entry.push(c.name.as_str());
+                if include_cols {
+                    if let Some(pruned) = pruned_opt {
+                        for cid in &pruned.pruned_columns {
+                            if let Ok((t, c)) = split_table_column(cid) {
+                                cols_by_table.entry(t).or_default().push(c);
+                            }
+                        }
+                    } else {
+                        for c in &m.columns {
+                            if c.is_hidden || c.name.starts_with("RowNumber-") {
+                                continue;
+                            }
+                            let entry = cols_by_table.entry(c.table.clone()).or_default();
+                            if entry.len() < col_cap {
+                                entry.push(c.name.clone());
+                            }
+                        }
                     }
                 }
+                let pruned_m_set: Option<std::collections::HashSet<String>> = pruned_opt.map(|p| {
+                    p.pruned_measures.iter().map(|s| s.to_lowercase()).collect()
+                });
                 let visible_measures: Vec<Value> = m
                     .measures
                     .iter()
-                    .filter(|x| !x.is_hidden)
+                    .filter(|x| {
+                        !x.is_hidden
+                            && pruned_m_set
+                                .as_ref()
+                                .map(|s| s.contains(&x.name.to_lowercase()))
+                                .unwrap_or(true)
+                    })
                     .map(|x| {
                         let ov_safety = overlay.as_ref().and_then(|o| {
                             o.metrics.iter().find(|om| {
@@ -425,11 +496,20 @@ impl RouterEngine {
                     "workspace": m.workspace_name,
                     "refresh_gen": m.refresh_gen,
                     "tables": visible_tables,
-                    "columns_by_table": cols_by_table,
                     "measure_count": visible_measures.len(),
                     "measures": visible_measures,
                     "relationship_count": m.relationships.len(),
                 });
+                if !cols_by_table.is_empty() {
+                    item["columns_by_table"] = json!(cols_by_table);
+                }
+                if let Some(pruned) = pruned_opt {
+                    item["spotlight_pruned"] = json!(true);
+                    item["token_reduction_pct"] = json!(pruned.token_reduction_pct);
+                    if let Some(da) = &pruned.date_axis {
+                        item["date_axis"] = json!(da);
+                    }
+                }
                 if let Some(om) = om_opt {
                     item["status"] = json!(om.status);
                     if let Some(dc) = &om.default_date_column {
@@ -1031,7 +1111,12 @@ impl RouterEngine {
                     } else {
                         // 2. Unique substring match ("contoso" -> "Contoso Energy")
                         let sub: Vec<&str> = real_strs.iter().copied().filter(|r| r.to_lowercase().contains(&vl)).collect();
-                        if sub.len() == 1 { Some(sub[0]) } else { None }
+                        if sub.len() == 1 {
+                            Some(sub[0])
+                        } else {
+                            // 3. Vector Spotlight trigram fuzzy match ("regin-a" -> "Region-A", strictly user-scoped RLS cache)
+                            vector::best_vector_value_match(v, &real_strs)
+                        }
                     };
                     if let Some(mval) = matched {
                         resolved_filters.push(json!({ "column": f.column, "from": v.clone(), "to": mval }));
@@ -1859,6 +1944,17 @@ impl RouterEngine {
         res["ontology_version"] = json!(ont.version);
         res["elapsed_ms"] = json!(elapsed_ms(t0));
         Ok(res)
+    }
+
+    /// Export a byte-for-byte compatible `g476.vector-spotlight.v1` JSON index for a live model.
+    pub async fn export_spotlight(&self, model_name: &str) -> Result<Value> {
+        let schema = self.resolve_model(model_name).await?;
+        let ont = if self.ontology_path.is_some() {
+            self.current_ontology(false).await.ok()
+        } else {
+            self.ontology_state.read().await.as_ref().map(|(o, _)| o.clone())
+        };
+        Ok(vector::export_spotlight_json(&schema, ont.as_ref()))
     }
 
     /// Tool 7: `ontology_lineage` — full provenance, model bindings, hashes, and verified links.

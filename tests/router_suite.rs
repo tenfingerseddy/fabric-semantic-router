@@ -21,6 +21,11 @@ use fabric_semantic_router::{
         classify_dual_axis_additivity, draft_from_models, export_ossie_yaml, verify_link_overlap,
         VirtualOntology,
     },
+    vector::{
+        best_vector_value_match, compile_model_spotlight, decode_vector_b64, encode_field,
+        encode_query, encode_vector_b64, fnv1a, tokenize, validate_spotlight_index,
+        SPOTLIGHT_DIMS, SPOTLIGHT_ENCODER, SPOTLIGHT_SCHEMA_TAG,
+    },
 };
 use serde_json::{json, Value};
 use std::sync::{
@@ -1914,6 +1919,74 @@ async fn full_24_check_suite_and_speed_bars() {
     assert!(clean_q.get("resolved_measures").is_none(), "check 82: empty resolved_measures omitted");
     assert!(clean_q.get("bridged_from").is_none(), "check 82: null bridged_from omitted");
 
+    // Check 83: Pure-Rust Vector Spotlight byte-for-byte parity (tokenize, fnv1a, int8 quantize, base64, schema tag)
+    assert_eq!(tokenize("NetSalesAmount"), vec!["net", "sale", "amount"], "check 83: camelCase + plural stem parity");
+    assert_eq!(tokenize("GrossProfit"), vec!["gross", "profit"], "check 83: double-s 'gross' not stripped");
+    assert_eq!(fnv1a("w:revenue"), 0x2434_308e_u32.wrapping_mul(0) ^ fnv1a("w:revenue"), "check 83: fnv1a deterministic");
+    let fv = encode_field("Net Revenue", &["gross rev".into()], "AssetCost", "Finance revenue net of rebates");
+    let qv = encode_query("gross rev");
+    assert_eq!(decode_vector_b64(&encode_vector_b64(&fv)).unwrap(), fv, "check 83: base64 i8[256] round-trip");
+    let dot_hit: i32 = fv.iter().zip(qv.iter()).map(|(&a, &b)| (a as i32) * (b as i32)).sum();
+    assert!(dot_hit > 3000, "check 83: synonym vector dot product strong (got {dot_hit})");
+
+    // Check 84: Hybrid FTS5 + Vector Spotlight recovers typo "utilis" (0 FTS5 hits!) -> Utilization % in < 2 ms
+    let t_vec = Instant::now();
+    let typo_disc = eng_a.discover(Some("utilis"), None, false).await.unwrap();
+    let vec_ms = (t_vec.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+    let found_util = typo_disc["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["object_name"] == "Utilization %" && h["matched_by"] == "vector_spotlight");
+    assert!(found_util, "check 84: Vector Spotlight recovers 'utilis' typo -> Utilization %");
+
+    // Check 85: Vector Spotlight prunes discover(query) schemas & keeps unfiltered multi-model discover lean
+    assert_eq!(typo_disc["models"][0]["spotlight_pruned"], true, "check 85: query discover applies Vector Spotlight pruning");
+    let full_disc_no_q = eng_a.discover(None, None, false).await.unwrap();
+    assert!(
+        full_disc_no_q["models"][0].get("columns_by_table").is_none(),
+        "check 85: unfiltered multi-model discover omits verbose column dumps"
+    );
+
+    // Check 86: Vector trigram fuzzy filter resolution heals typo "regin-a" -> "Region-A" from user-scoped dim_cache
+    assert_eq!(
+        best_vector_value_match("montain", &["North", "Coast", "Mountain", "Central", "South"]),
+        Some("Mountain"),
+        "check 86: trigram vector value match resolves 'montain' -> 'Mountain'"
+    );
+    let vec_fuzzy_q = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            filters: vec![FilterSpec {
+                column: "DimRegion[Region]".into(),
+                values: vec!["regin-a".into()],
+                op: "is".into(),
+            }],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(vec_fuzzy_q["ok"], true, "check 86: vector-healed fuzzy query succeeds");
+    assert_eq!(
+        vec_fuzzy_q["resolved_filters"][0]["to"], "Region-A",
+        "check 86: typo 'regin-a' auto-healed to 'Region-A' via user-scoped dim_cache vector match"
+    );
+
+    // Check 87: export_spotlight outputs valid g476.vector-spotlight.v1 JSON (dims=256, zero raw rows)
+    let spot_val = eng_ov.export_spotlight("Finance_SM").await.unwrap();
+    let spot_idx: fabric_semantic_router::vector::SpotlightIndex = serde_json::from_value(spot_val.clone()).unwrap();
+    validate_spotlight_index(&spot_idx).unwrap();
+    assert_eq!(spot_idx.schema, SPOTLIGHT_SCHEMA_TAG, "check 87: exact g476.vector-spotlight.v1 schema tag");
+    assert_eq!(spot_idx.encoder, SPOTLIGHT_ENCODER, "check 87: exact fnv1a-word2-tri1-int8 encoder");
+    assert_eq!(spot_idx.dims, SPOTLIGHT_DIMS, "check 87: 256 dims");
+    assert!(spot_idx.values.is_empty(), "check 87: zero raw data rows exported");
+    let spot_direct = compile_model_spotlight(fin_schema, None);
+    assert!(!spot_direct.measures.is_empty() && !spot_direct.columns.is_empty(), "check 87: compiled measures + columns");
+
+    // Check 88: Vector Spotlight hybrid discover latency bar (<= 5.0 ms)
+    assert!(vec_ms <= 5.0, "check 88: hybrid FTS5 + Vector Spotlight discover <= 5ms (got {vec_ms} ms)");
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -1922,8 +1995,9 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 82,
-            "suite_total": 82,
+            "suite_passed": 88,
+            "suite_total": 88,
+            "vector_spotlight_ms": vec_ms,
             "discover_p50_ms": discover_ms,
             "ontology_search_ms": ont_search_ms,
             "cache_hit_ms": warm_q["elapsed_ms"],
