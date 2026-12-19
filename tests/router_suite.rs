@@ -2311,6 +2311,170 @@ async fn full_24_check_suite_and_speed_bars() {
         "check 100: build_structured_dax canonicalizes lowercase sort_by measure casing (got: {canon_sort_dax})"
     );
 
+    // Check 101: Canonical same-grain fusion fuses quoted vs unquoted columns, swapped group_by order,
+    // and differently-cased/reordered filter values into 1 single HTTP call
+    let calls_pre_cfuse = state.query_calls.load(Ordering::SeqCst);
+    let cfuse = eng_a
+        .query_batch(vec![
+            SingleQuerySpec {
+                model: "Finance_SM".into(),
+                measures: vec!["Total Annual Cost".into()],
+                group_by: vec!["DimRegion[Region]".into(), "AssetCost[Year]".into()],
+                filters: vec![FilterSpec {
+                    column: "DimRegion[Region]".into(),
+                    values: vec!["Region-B".into(), "Region-A".into()],
+                    op: "IS".into(),
+                }],
+                ..Default::default()
+            },
+            SingleQuerySpec {
+                model: "finance_sm".into(),
+                measures: vec!["Net Revenue".into()],
+                group_by: vec!["'AssetCost'[year]".into(), "'DimRegion'[region]".into()],
+                filters: vec![FilterSpec {
+                    column: "'dimregion'[region]".into(),
+                    values: vec!["Region-A".into(), "Region-B".into()],
+                    op: "is".into(),
+                }],
+                ..Default::default()
+            },
+        ])
+        .await
+        .unwrap();
+    let calls_post_cfuse = state.query_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        cfuse["fused_calls_saved"], 1,
+        "check 101: canonical quote/order-insensitive same-grain queries fuse (saved 1 call)"
+    );
+    assert_eq!(
+        calls_post_cfuse - calls_pre_cfuse,
+        1,
+        "check 101: only 1 live Fabric HTTP call fired for both slots"
+    );
+    assert_eq!(cfuse["results"][0]["fused"], true, "check 101: slot 0 marked fused");
+    assert_eq!(cfuse["results"][1]["fused"], true, "check 101: slot 1 marked fused");
+
+    // Check 102: Partial-failure isolation in fused batch: one typo slot never poisons valid sibling slot
+    let partial_fuse = eng_a
+        .query_batch(vec![
+            SingleQuerySpec {
+                model: "Finance_SM".into(),
+                measures: vec!["Total Annual Cost".into()],
+                group_by: vec!["DimRegion[Region]".into()],
+                ..Default::default()
+            },
+            SingleQuerySpec {
+                model: "Finance_SM".into(),
+                measures: vec!["Total Annul Cost".into()],
+                group_by: vec!["DimRegion[Region]".into()],
+                ..Default::default()
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        partial_fuse["results"][0]["ok"], true,
+        "check 102: valid sibling query succeeds even when same-grain partner has a typo"
+    );
+    assert_eq!(
+        partial_fuse["results"][1]["ok"], false,
+        "check 102: typo sibling returns ok:false cleanly"
+    );
+    assert!(
+        partial_fuse["results"][1]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Did you mean: 'Total Annual Cost'"),
+        "check 102: typo sibling returns vector Did-you-mean suggestion"
+    );
+    assert_eq!(
+        partial_fuse["fused_calls_saved"], 0,
+        "check 102: fallback batch reports 0 fused_calls_saved honestly"
+    );
+
+    // Check 103: cross_model_filter with lowercase table/key_column/parent_column canonicalizes and resolves chain
+    let cmf_lower = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            cross_model_filter: Some(CrossModelFilter {
+                from_model: "Operations_SM".into(),
+                table: "asset".into(),
+                key_column: "assetid".into(),
+                target_column: "AssetCost[AssetId]".into(),
+                filters: vec![],
+                parent_column: Some("parentassetid".into()),
+                start_id: Some("A-01".into()),
+                max_hops: 3,
+            }),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(cmf_lower["ok"], true, "check 103: lowercase cross_model_filter succeeds");
+    assert!(
+        cmf_lower["row_count"].as_u64().unwrap_or(0) >= 1,
+        "check 103: lowercase key_column no longer silently drops resolved chain keys (got 0 rows)"
+    );
+
+    // Check 104: cross_model_filter typo fails fast pre-flight with Did-you-mean and 0 wasted HTTP calls
+    let calls_pre_cmf = state.query_calls.load(Ordering::SeqCst);
+    let cmf_typo = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            cross_model_filter: Some(CrossModelFilter {
+                from_model: "Operations_SM".into(),
+                table: "Asset".into(),
+                key_column: "AssettId".into(),
+                target_column: "AssetCost[AssetId]".into(),
+                filters: vec![],
+                parent_column: None,
+                start_id: None,
+                max_hops: 3,
+            }),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(cmf_typo["ok"], false, "check 104: cross_model_filter typo rejected pre-flight");
+    assert!(
+        cmf_typo["error"].as_str().unwrap_or("").contains("Did you mean: 'AssetId'"),
+        "check 104: cross_model_filter typo suggests 'AssetId' (got: {})",
+        cmf_typo["error"]
+    );
+    assert_eq!(
+        state.query_calls.load(Ordering::SeqCst),
+        calls_pre_cmf,
+        "check 104: 0 wasted HTTP calls on cross_model_filter typo"
+    );
+
+    // Check 105: HTTP sidecar POST /v1/spotlight returns schema-valid g476.vector-spotlight.v1 JSON
+    let http_spot: Value = http
+        .post(format!("{sidecar_base}/v1/spotlight"))
+        .header("Authorization", "Bearer tok-user-a")
+        .json(&json!({ "model": "Finance_SM" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let http_spot_idx: fabric_semantic_router::vector::SpotlightIndex =
+        serde_json::from_value(http_spot).unwrap();
+    validate_spotlight_index(&http_spot_idx).unwrap();
+    assert_eq!(http_spot_idx.dims, SPOTLIGHT_DIMS, "check 105: HTTP /v1/spotlight returns valid 256-dim index");
+
+    // Check 106: HTTP sidecar /v1/ontology/search accepts delegated OBO Bearer token cleanly
+    let http_ont_obo = http
+        .post(format!("{sidecar_base}/v1/ontology/search"))
+        .header("Authorization", "Bearer tok-user-b")
+        .json(&json!({ "query": "opex", "limit": 5 }))
+        .send()
+        .await
+        .unwrap();
+    assert!(http_ont_obo.status().is_success(), "check 106: HTTP /v1/ontology/search with OBO Bearer returns 200");
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -2319,8 +2483,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 100,
-            "suite_total": 100,
+            "suite_passed": 106,
+            "suite_total": 106,
             "vector_spotlight_ms": warm_vec_ms,
             "scale_1500_field_ms": scale_1500_ms,
             "discover_p50_ms": discover_ms,

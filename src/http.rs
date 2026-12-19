@@ -19,6 +19,7 @@ pub fn build_router(engine: RouterEngine) -> Router {
         .route("/v1/peek", post(http_peek))
         .route("/v1/query", post(http_query))
         .route("/v1/explain", post(http_explain))
+        .route("/v1/spotlight", post(http_spotlight))
         .route("/v1/ontology/search", post(http_ont_search))
         .route("/v1/ontology/resolve", post(http_ont_resolve))
         .route("/v1/ontology/lineage", post(http_ont_lineage))
@@ -131,10 +132,22 @@ async fn http_explain(
         .map_err(err_resp)
 }
 
-async fn http_ont_search(
+async fn http_spotlight(
     State(eng): State<RouterEngine>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let eng = scoped_engine(&eng, &headers);
+    let model = body["model"].as_str().unwrap_or("");
+    eng.export_spotlight(model).await.map(Json).map_err(err_resp)
+}
+
+async fn http_ont_search(
+    State(eng): State<RouterEngine>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let eng = scoped_engine(&eng, &headers);
     let q = body["query"].as_str().unwrap_or("");
     let limit = body["limit"].as_u64().unwrap_or(20) as usize;
     eng.ontology_search(q, body["kind"].as_str(), limit)
@@ -145,8 +158,10 @@ async fn http_ont_search(
 
 async fn http_ont_resolve(
     State(eng): State<RouterEngine>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let eng = scoped_engine(&eng, &headers);
     let term = body["term"].as_str().unwrap_or("");
     eng.ontology_resolve(term, body["kind"].as_str())
         .await
@@ -156,8 +171,10 @@ async fn http_ont_resolve(
 
 async fn http_ont_lineage(
     State(eng): State<RouterEngine>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let eng = scoped_engine(&eng, &headers);
     let id_or_name = body["id_or_name"]
         .as_str()
         .or_else(|| body["name"].as_str())

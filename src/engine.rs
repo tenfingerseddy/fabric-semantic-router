@@ -770,6 +770,7 @@ impl RouterEngine {
         }
 
         // Group same-grain, non-TOPN structured queries on the same model so they fuse into 1 HTTP call
+        // Canonicalize quotes, casing, group_by ordering, and filter ordering so semantically identical slices fuse cleanly
         let mut groups: std::collections::BTreeMap<String, Vec<(usize, SingleQuerySpec)>> =
             std::collections::BTreeMap::new();
         let mut singles: Vec<(usize, SingleQuerySpec)> = Vec::new();
@@ -779,15 +780,46 @@ impl RouterEngine {
                 && spec.top.is_none()
                 && spec.cross_model_filter.is_none()
             {
-                let mut f_canon = spec.filters.clone();
-                f_canon.sort_by_key(|a| a.column.to_lowercase());
-                let g_canon: Vec<String> = spec.group_by.iter().map(|g| g.trim().to_lowercase()).collect();
+                let mut f_canon: Vec<(String, String, Vec<String>)> = spec
+                    .filters
+                    .iter()
+                    .map(|f| {
+                        let col_norm = split_table_column(&f.column)
+                            .map(|(t, c)| format!("{}[{}]", t.to_lowercase(), c.to_lowercase()))
+                            .unwrap_or_else(|_| f.column.trim().to_lowercase());
+                        let op_norm = {
+                            let o = f.op.trim().to_lowercase();
+                            if o.is_empty() { "is".to_string() } else { o }
+                        };
+                        let mut vals = f.values.clone();
+                        if matches!(op_norm.as_str(), "is" | "is_not") {
+                            vals.sort();
+                        }
+                        (col_norm, op_norm, vals)
+                    })
+                    .collect();
+                f_canon.sort();
+                let mut g_canon: Vec<String> = spec
+                    .group_by
+                    .iter()
+                    .map(|g| {
+                        split_table_column(g)
+                            .map(|(t, c)| format!("{}[{}]", t.to_lowercase(), c.to_lowercase()))
+                            .unwrap_or_else(|_| g.trim().to_lowercase())
+                    })
+                    .collect();
+                g_canon.sort();
+                let sort_canon = spec.sort_by.as_deref().map(|sb| {
+                    split_table_column(sb)
+                        .map(|(t, c)| format!("{}[{}]", t.to_lowercase(), c.to_lowercase()))
+                        .unwrap_or_else(|_| sb.trim().to_lowercase())
+                });
                 let key = format!(
                     "{}|{}|{}|{:?}|{}|{}",
                     spec.model.trim().to_lowercase(),
                     g_canon.join(","),
                     serde_json::to_string(&f_canon).unwrap_or_default(),
-                    spec.sort_by.as_deref().map(str::to_lowercase),
+                    sort_canon,
                     spec.descending,
                     spec.max_rows
                 );
@@ -806,14 +838,9 @@ impl RouterEngine {
             }
         }
 
-        let fused_calls_saved: usize = fused_groups
-            .iter()
-            .map(|g| g.len().saturating_sub(1))
-            .sum();
-
         let conflicts_ref = &conflicts;
         let single_futs = singles.into_iter().map(|(idx, spec)| async move {
-            vec![(idx, self.run_one_query(spec, conflicts_ref).await)]
+            (0usize, vec![(idx, self.run_one_query(spec, conflicts_ref).await)])
         });
         let fused_futs = fused_groups.into_iter().map(|group| async move {
             let group_len = group.len();
@@ -828,6 +855,14 @@ impl RouterEngine {
                 }
             }
             let base = self.run_one_query(merged, conflicts_ref).await;
+            // Safe partial-failure isolation: if a merged call fails (e.g. one slot had a typo),
+            // re-run each slot individually in parallel so valid sibling queries still succeed!
+            if !base["ok"].as_bool().unwrap_or(false) {
+                let fallback_futs = group.into_iter().map(|(idx, orig)| async move {
+                    (idx, self.run_one_query(orig, conflicts_ref).await)
+                });
+                return (0usize, join_all(fallback_futs).await);
+            }
             // Map any resolved ontology synonym ("opex" -> "Total Annual Cost") so projection keeps the resolved column
             let mut syn_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
             if let Some(rms) = base["resolved_measures"].as_array() {
@@ -837,56 +872,57 @@ impl RouterEngine {
                     }
                 }
             }
-            group
+            let projected_slots = group
                 .into_iter()
                 .map(|(idx, orig)| {
                     let mut proj = base.clone();
-                    if proj["ok"].as_bool().unwrap_or(false) {
-                        // Project only the columns and measures requested by this slot (case-insensitive + resolved synonyms)
-                        let mut keep_lower: std::collections::HashSet<String> = orig
-                            .measures
-                            .iter()
-                            .map(|m| m.to_lowercase())
-                            .collect();
-                        for m in &orig.measures {
-                            if let Some(resolved) = syn_map.get(&m.to_lowercase()) {
-                                keep_lower.insert(resolved.to_lowercase());
-                            }
+                    // Project only the columns and measures requested by this slot (case-insensitive + resolved synonyms)
+                    let mut keep_lower: std::collections::HashSet<String> = orig
+                        .measures
+                        .iter()
+                        .map(|m| m.to_lowercase())
+                        .collect();
+                    for m in &orig.measures {
+                        if let Some(resolved) = syn_map.get(&m.to_lowercase()) {
+                            keep_lower.insert(resolved.to_lowercase());
                         }
-                        for gcol in &orig.group_by {
-                            if let Ok((_, c)) = split_table_column(gcol) {
-                                keep_lower.insert(c.to_lowercase());
-                            }
-                            keep_lower.insert(gcol.to_lowercase());
-                        }
-                        if let Some(rows) = proj["rows"].as_array() {
-                            let projected: Vec<Value> = rows
-                                .iter()
-                                .map(|r| {
-                                    let Some(obj) = r.as_object() else { return r.clone() };
-                                    let mut out = Map::new();
-                                    for (k, v) in obj {
-                                        if keep_lower.contains(&k.to_lowercase()) {
-                                            out.insert(k.clone(), v.clone());
-                                        }
-                                    }
-                                    Value::Object(out)
-                                })
-                                .collect();
-                            proj["row_count"] = json!(projected.len());
-                            proj["rows"] = Value::Array(projected);
-                        }
-                        proj["fused"] = json!(true);
-                        proj["fused_count"] = json!(group_len);
                     }
+                    for gcol in &orig.group_by {
+                        if let Ok((_, c)) = split_table_column(gcol) {
+                            keep_lower.insert(c.to_lowercase());
+                        }
+                        keep_lower.insert(gcol.to_lowercase());
+                    }
+                    if let Some(rows) = proj["rows"].as_array() {
+                        let projected: Vec<Value> = rows
+                            .iter()
+                            .map(|r| {
+                                let Some(obj) = r.as_object() else { return r.clone() };
+                                let mut out = Map::new();
+                                for (k, v) in obj {
+                                    if keep_lower.contains(&k.to_lowercase()) {
+                                        out.insert(k.clone(), v.clone());
+                                    }
+                                }
+                                Value::Object(out)
+                            })
+                            .collect();
+                        proj["row_count"] = json!(projected.len());
+                        proj["rows"] = Value::Array(projected);
+                    }
+                    proj["fused"] = json!(true);
+                    proj["fused_count"] = json!(group_len);
                     (idx, proj)
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (group_len.saturating_sub(1), projected_slots)
         });
 
         let (single_out, fused_out) = tokio::join!(join_all(single_futs), join_all(fused_futs));
         let mut results = vec![Value::Null; n];
-        for batch in single_out.into_iter().chain(fused_out) {
+        let mut fused_calls_saved = 0usize;
+        for (saved, batch) in single_out.into_iter().chain(fused_out) {
+            fused_calls_saved += saved;
             for (idx, val) in batch {
                 results[idx] = val;
             }
@@ -901,25 +937,39 @@ impl RouterEngine {
     }
 
     /// Resolve cross-model keys (with optional cyclic-safe multi-hop parent-chain BFS) into a TREATAS filter.
+    /// Pre-flight validates & canonicalizes table, key_column, parent_column, and source filters (0 wasted HTTP calls on typos).
     async fn resolve_cross_model_filter(&self, cmf: &CrossModelFilter) -> Result<FilterSpec> {
         let src = self.resolve_model(&cmf.from_model).await?;
         let user_hash = self.fabric.auth().user_hash().await?;
-        let qt = quote_table(&cmf.table);
-        let dax = if let Some(pcol) = cmf.parent_column.as_deref() {
-            format!("EVALUATE SUMMARIZE({qt}, {qt}[{}], {qt}[{}])", cmf.key_column, pcol)
+        let (canon_table, canon_key) = resolve_schema_column(&src, &cmf.table, &cmf.key_column)?;
+        let canon_parent = if let Some(pcol) = cmf.parent_column.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let (_, cp) = resolve_schema_column(&src, &canon_table, pcol)?;
+            Some(cp)
+        } else {
+            None
+        };
+        let mut canon_filters = cmf.filters.clone();
+        for f in &mut canon_filters {
+            let (ft, fc) = split_table_column(&f.column)?;
+            let (ct, cc) = resolve_schema_column(&src, &ft, &fc)?;
+            f.column = format!("{ct}[{cc}]");
+        }
+
+        let qt = quote_table(&canon_table);
+        let dax = if let Some(pcol) = canon_parent.as_deref() {
+            format!("EVALUATE SUMMARIZE({qt}, {qt}[{canon_key}], {qt}[{pcol}])")
         } else {
             let mut fargs: Vec<String> = Vec::new();
-            for f in &cmf.filters {
+            for f in &canon_filters {
                 if let Some(expr) = build_filter_expr(&src, f)? {
                     fargs.push(expr);
                 }
             }
             if fargs.is_empty() {
-                format!("EVALUATE SUMMARIZE({qt}, {qt}[{}])", cmf.key_column)
+                format!("EVALUATE SUMMARIZE({qt}, {qt}[{canon_key}])")
             } else {
                 format!(
-                    "EVALUATE SUMMARIZECOLUMNS({qt}[{}], {})",
-                    cmf.key_column,
+                    "EVALUATE SUMMARIZECOLUMNS({qt}[{canon_key}], {})",
                     fargs.join(", ")
                 )
             }
@@ -943,12 +993,12 @@ impl RouterEngine {
         };
 
         let resolved: Vec<String> = if let (Some(pcol), Some(start)) =
-            (cmf.parent_column.as_deref(), cmf.start_id.as_deref())
+            (canon_parent.as_deref(), cmf.start_id.as_deref())
         {
             let edges: Vec<(String, String)> = rows
                 .iter()
                 .filter_map(|r| {
-                    let child = val_as_key(r.get(&cmf.key_column)?)?;
+                    let child = val_as_key(r.get(&canon_key)?)?;
                     let parent = val_as_key(r.get(pcol)?)?;
                     Some((parent, child))
                 })
@@ -957,7 +1007,7 @@ impl RouterEngine {
         } else {
             let mut set = std::collections::BTreeSet::new();
             for r in &rows {
-                if let Some(k) = r.get(&cmf.key_column).and_then(val_as_key) {
+                if let Some(k) = r.get(&canon_key).and_then(val_as_key) {
                     set.insert(k);
                 }
             }

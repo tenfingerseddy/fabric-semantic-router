@@ -1,12 +1,15 @@
 # Changelog
 
-## Unreleased
+## v0.7.0 (2026-12-20)
 
+- Upgraded same-grain DAX query fusion in `query_batch` to canonicalize quotes, casing, `group_by` order, and `filters` order so semantically identical batch queries fuse into 1 HTTP call, and added partial-failure isolation so one typo slot falls back cleanly without poisoning valid sibling queries.
+- Fixed silent 0-row lowercase `key_column` bug in `cross_model_filter` by adding pre-flight schema validation and case canonicalization across `table`, `key_column`, `parent_column`, and source `filters` (`0` wasted Fabric HTTP calls + vector `Did you mean?` hints on typos).
+- Added `POST /v1/spotlight` (exporting schema-valid `g476.vector-spotlight.v1` JSON) and per-request OBO `Authorization: Bearer` scoping across all `/v1/ontology/*` routes on the local `--http` sidecar.
 - Added flexible JSON filter value coercion (`FilterSpec.values` now accepts JSON integers, floats, booleans, scalars, and the singular `"value"` alias) so AI agents never fail deserialization when filtering numeric years (`[2025]`) or booleans (`[true]`).
 - Fixed DAX literal formatting for ISO `DateTime` timestamps returned by `peek` (`"2025-01-15T00:00:00"` -> `DATE(2025, 1, 15)`, non-midnight -> `DATE(...) + TIME(...)`) and Boolean columns (`TRUE()` / `FALSE()` instead of quoted text strings).
 - Added native `not_contains` (`NOT(CONTAINSSTRING(...))`) and `ends_with` (`RIGHT(..., LEN(...))`) text filter operators, expanded non-additive DAX guards to cover statistical/ranking functions (`STDEV`, `VAR.S`, `VAR.P`, `VARX`, `RANKX`, `GEOMEAN`), and canonicalized lowercase `sort_by` measures in `build_structured_dax`.
 - Eliminated false-positive `detect_kpi_conflicts` alerts when Power BI masks `Measure.Expression` as empty for read-only REST users.
-- Expanded automated release verification suite to `100 / 100` checks (`0` clippy warnings).
+- Expanded automated release verification suite to `106 / 106` checks (`0` clippy warnings).
 
 ## v0.6.0 (2026-12-19)
 
