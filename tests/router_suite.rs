@@ -14,7 +14,7 @@ use fabric_semantic_router::{
     cache::LocalCache,
     dax::{build_structured_dax, detect_kpi_conflicts, validate_readonly_dax, FilterSpec},
     engine::{bfs_chain_ids, CrossModelFilter, RouterEngine, SingleQuerySpec},
-    fabric::{extract_pbi_error_message, FabricClient, MeasureMeta, ModelSchema},
+    fabric::{extract_pbi_error_message, ColumnMeta, FabricClient, MeasureMeta, ModelSchema, TableMeta},
     http::build_router,
     mcp::handle_rpc,
     ontology::{
@@ -23,8 +23,9 @@ use fabric_semantic_router::{
     },
     vector::{
         best_vector_value_match, compile_model_spotlight, decode_vector_b64, encode_field,
-        encode_query, encode_vector_b64, fnv1a, tokenize, validate_spotlight_index,
-        SPOTLIGHT_DIMS, SPOTLIGHT_ENCODER, SPOTLIGHT_SCHEMA_TAG,
+        encode_query, encode_vector_b64, fnv1a, prune_model_for_query, suggest_similar, tokenize,
+        validate_spotlight_index, CompiledSpotlight, SPOTLIGHT_DIMS, SPOTLIGHT_ENCODER,
+        SPOTLIGHT_SCHEMA_TAG,
     },
 };
 use serde_json::{json, Value};
@@ -1987,6 +1988,174 @@ async fn full_24_check_suite_and_speed_bars() {
     // Check 88: Vector Spotlight hybrid discover latency bar (<= 5.0 ms)
     assert!(vec_ms <= 5.0, "check 88: hybrid FTS5 + Vector Spotlight discover <= 5ms (got {vec_ms} ms)");
 
+    // Check 89: Pre-compiled CompiledSpotlight cache matches uncached prune_model_for_query identically
+    // and warm cached discover(query) executes in <= 2.0 ms
+    let compiled_fin = CompiledSpotlight::compile(fin_schema, None);
+    let (p_cached, h_cached) = compiled_fin.prune("annual cost by region", 6, 12);
+    let (p_direct, h_direct) = prune_model_for_query(fin_schema, None, "annual cost by region", 6, 12);
+    assert_eq!(p_cached.pruned_measures, p_direct.pruned_measures, "check 89: cached vs direct measures identical");
+    assert_eq!(p_cached.pruned_columns, p_direct.pruned_columns, "check 89: cached vs direct columns identical");
+    assert_eq!(p_cached.top_score, p_direct.top_score, "check 89: cached vs direct top_score identical");
+    assert_eq!(h_cached.len(), h_direct.len(), "check 89: cached vs direct hits identical");
+    let t_warm_vec = Instant::now();
+    let warm_vec_disc = eng_a.discover(Some("annual cost"), None, false).await.unwrap();
+    let warm_vec_ms = (t_warm_vec.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+    assert!(warm_vec_ms <= 2.0, "check 89: warm cached Vector Spotlight discover <= 2.0ms (got {warm_vec_ms} ms)");
+
+    // Check 90: discover(query) ranks most relevant model FIRST via spotlight_score
+    assert_eq!(
+        typo_disc["models"][0]["model"], "Operations_SM",
+        "check 90: discover('utilis') ranks Operations_SM first via spotlight_score"
+    );
+    assert!(
+        typo_disc["models"][0]["spotlight_score"].as_f64().unwrap_or(0.0) > 0.3,
+        "check 90: top model exposes positive spotlight_score"
+    );
+    assert_eq!(
+        warm_vec_disc["models"][0]["model"], "Finance_SM",
+        "check 90: discover('annual cost') ranks Finance_SM first via spotlight_score"
+    );
+
+    // Check 91: Vector "Did you mean?" hints on measure typos in query AND explain (0 wasted HTTP calls)
+    let calls_pre_dym = state.query_calls.load(Ordering::SeqCst);
+    let dym_q = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Operations_SM".into(),
+            measures: vec!["Utilis".into()],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(dym_q["ok"], false, "check 91: measure typo rejected pre-flight");
+    assert!(
+        dym_q["error"].as_str().unwrap_or("").contains("Did you mean: 'Utilization %'"),
+        "check 91: query suggests 'Utilization %' for 'Utilis' (got: {})",
+        dym_q["error"]
+    );
+    let dym_exp = eng_a
+        .explain("Finance_SM", "Total Annul Cost", vec![], vec![], None, 5)
+        .await;
+    assert!(dym_exp.is_err(), "check 91: explain typo rejected pre-flight");
+    let dym_exp_msg = dym_exp.unwrap_err().to_string();
+    assert!(
+        dym_exp_msg.contains("Did you mean: 'Total Annual Cost'"),
+        "check 91: explain suggests 'Total Annual Cost' for 'Total Annul Cost' (got: {dym_exp_msg})"
+    );
+    assert_eq!(state.query_calls.load(Ordering::SeqCst), calls_pre_dym, "check 91: 0 wasted HTTP calls");
+
+    // Check 92: Vector "Did you mean?" hints on column, table, and model typos in peek & query (0 wasted HTTP calls)
+    let dym_col = eng_a.peek("Finance_SM", "DimRegion", "Regon", None, 10).await;
+    let dym_col_msg = dym_col.unwrap_err().to_string();
+    assert!(
+        dym_col_msg.contains("Did you mean: 'Region'"),
+        "check 92: peek column typo suggests 'Region' (got: {dym_col_msg})"
+    );
+    let dym_tbl = eng_a.peek("Finance_SM", "DimRegon", "Region", None, 10).await;
+    let dym_tbl_msg = dym_tbl.unwrap_err().to_string();
+    assert!(
+        dym_tbl_msg.contains("Did you mean: 'DimRegion'"),
+        "check 92: peek table typo suggests 'DimRegion' (got: {dym_tbl_msg})"
+    );
+    let dym_mod = eng_a.peek("Finace_SM", "DimRegion", "Region", None, 10).await;
+    let dym_mod_msg = dym_mod.unwrap_err().to_string();
+    assert!(
+        dym_mod_msg.contains("Did you mean: 'Finance_SM'"),
+        "check 92: model typo suggests 'Finance_SM' (got: {dym_mod_msg})"
+    );
+    assert_eq!(
+        suggest_similar("Net Revnue", &["Total Annual Cost", "Net Revenue", "Utilization %"], 2)[0],
+        "Net Revenue",
+        "check 92: suggest_similar ranks 'Net Revenue' #1"
+    );
+    assert_eq!(state.query_calls.load(Ordering::SeqCst), calls_pre_dym, "check 92: 0 wasted HTTP calls");
+
+    // Check 93: Wide-tenant scale benchmark (50 models x 30 fields = 1,500 fields) warm cached vector scan <= 3.0 ms
+    let wide_compiled: Vec<CompiledSpotlight> = (0..50)
+        .map(|mi| {
+            let mut cols = Vec::with_capacity(20);
+            for ci in 0..20 {
+                cols.push(ColumnMeta {
+                    table: if ci == 0 { "DimDate".into() } else { format!("Dim_{mi}") },
+                    name: if ci == 0 { "CalendarDate".into() } else { format!("Attr_{mi}_{ci}") },
+                    data_type: if ci == 0 { "DateTime".into() } else { "String".into() },
+                    description: format!("Dimension attribute {ci} on model {mi}"),
+                    is_hidden: false,
+                    is_key: false,
+                });
+            }
+            let mut meas = Vec::with_capacity(10);
+            for ki in 0..10 {
+                meas.push(MeasureMeta {
+                    table: "Fact".into(),
+                    name: if mi == 37 && ki == 4 {
+                        "Fleet Utilization Ratio".into()
+                    } else {
+                        format!("KPI_{mi}_{ki}")
+                    },
+                    expression: "SUM(Fact[Val])".into(),
+                    format_string: String::new(),
+                    description: format!("Metric {ki} for domain {mi}"),
+                    display_folder: String::new(),
+                    is_hidden: false,
+                    additive: true,
+                });
+            }
+            let ms = ModelSchema {
+                workspace_id: "ws-scale".into(),
+                workspace_name: "ScaleWS".into(),
+                model_id: format!("m-scale-{mi}"),
+                model_name: format!("DomainModel_{mi}"),
+                refresh_gen: "r1".into(),
+                tables: vec![TableMeta {
+                    name: "Fact".into(),
+                    description: String::new(),
+                    is_hidden: false,
+                }],
+                columns: cols,
+                measures: meas,
+                relationships: vec![],
+            };
+            CompiledSpotlight::compile(&ms, None)
+        })
+        .collect();
+    let t_scale = Instant::now();
+    let mut best_model_idx = 0usize;
+    let mut best_model_score = -1.0f64;
+    for (i, c) in wide_compiled.iter().enumerate() {
+        let (pv, _) = c.prune("fleet utilis ratio", 6, 12);
+        if pv.top_score > best_model_score {
+            best_model_score = pv.top_score;
+            best_model_idx = i;
+        }
+    }
+    let scale_1500_ms = (t_scale.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+    assert_eq!(best_model_idx, 37, "check 93: 1,500-field vector scan finds exact target model #37 on typo");
+    assert!(
+        scale_1500_ms <= 3.0,
+        "check 93: 50-model 1,500-field cached Vector Spotlight scan <= 3.0ms (got {scale_1500_ms} ms)"
+    );
+
+    // Check 94: Overlay hot-reload invalidates cached CompiledSpotlight immediately so new synonym boosts vector match
+    let mut boosted_ov = overlay.clone();
+    boosted_ov
+        .metrics
+        .iter_mut()
+        .find(|m| m.name == "Total Annual Cost")
+        .unwrap()
+        .synonyms
+        .push("zebrafuel".into());
+    std::fs::write(&ont_file, serde_json::to_string_pretty(&boosted_ov).unwrap()).unwrap();
+    let reloaded_disc = eng_ov.discover(Some("zebrafuel"), None, true).await.unwrap();
+    let found_new_syn = reloaded_disc["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["object_name"] == "Total Annual Cost" && h["matched_by"] == "vector_spotlight");
+    assert!(
+        found_new_syn,
+        "check 94: overlay reload invalidates CompiledSpotlight cache so new synonym 'zebrafuel' matches immediately"
+    );
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -1995,9 +2164,10 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 88,
-            "suite_total": 88,
-            "vector_spotlight_ms": vec_ms,
+            "suite_passed": 94,
+            "suite_total": 94,
+            "vector_spotlight_ms": warm_vec_ms,
+            "scale_1500_field_ms": scale_1500_ms,
             "discover_p50_ms": discover_ms,
             "ontology_search_ms": ont_search_ms,
             "cache_hit_ms": warm_q["elapsed_ms"],

@@ -69,6 +69,8 @@ fn default_max_rows() -> usize {
 }
 
 type OntologyCache = Arc<tokio::sync::RwLock<Option<(VirtualOntology, Option<SystemTime>)>>>;
+type SpotlightCacheKey = (String, String, String, u64);
+type SpotlightCache = Arc<tokio::sync::RwLock<std::collections::HashMap<SpotlightCacheKey, Arc<vector::CompiledSpotlight>>>>;
 
 #[derive(Clone)]
 pub struct RouterEngine {
@@ -77,6 +79,7 @@ pub struct RouterEngine {
     workspace_filter: Option<String>,
     ontology_path: Option<PathBuf>,
     ontology_state: OntologyCache,
+    spotlight_cache: SpotlightCache,
 }
 
 impl RouterEngine {
@@ -91,6 +94,7 @@ impl RouterEngine {
             workspace_filter,
             ontology_path: None,
             ontology_state: Arc::new(tokio::sync::RwLock::new(None)),
+            spotlight_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
         }
     }
 
@@ -99,8 +103,9 @@ impl RouterEngine {
         self
     }
 
-    /// Derive a lightweight per-request engine sharing the warm HTTP/2 pool, SQLite cache, and
-    /// hot-reloading ontology state, strictly scoped to the caller's delegated OBO Bearer token.
+    /// Derive a lightweight per-request engine sharing the warm HTTP/2 pool, SQLite cache,
+    /// hot-reloading ontology state, and user-keyed compiled Vector Spotlight cache,
+    /// strictly scoped to the caller's delegated OBO Bearer token.
     pub fn with_bearer_token(&self, bearer: &str) -> Self {
         Self {
             fabric: self.fabric.with_bearer_token(bearer),
@@ -108,7 +113,36 @@ impl RouterEngine {
             workspace_filter: self.workspace_filter.clone(),
             ontology_path: self.ontology_path.clone(),
             ontology_state: self.ontology_state.clone(),
+            spotlight_cache: self.spotlight_cache.clone(),
         }
+    }
+
+    /// Return a cached pre-compiled `CompiledSpotlight` for `(user_hash, model_id, refresh_gen, overlay_fp)`
+    /// so repeated `discover(query)` calls execute pure integer dot products with zero re-tokenization
+    /// and strict per-user metadata isolation.
+    async fn get_compiled_spotlight(
+        &self,
+        user_hash: &str,
+        schema: &ModelSchema,
+        ont: Option<&VirtualOntology>,
+        overlay_fp: u64,
+    ) -> Arc<vector::CompiledSpotlight> {
+        let key = (
+            user_hash.to_string(),
+            schema.model_id.clone(),
+            schema.refresh_gen.clone(),
+            overlay_fp,
+        );
+        if let Some(hit) = self.spotlight_cache.read().await.get(&key) {
+            return hit.clone();
+        }
+        let compiled = Arc::new(vector::CompiledSpotlight::compile(schema, ont));
+        let mut guard = self.spotlight_cache.write().await;
+        if guard.len() >= 512 {
+            guard.clear();
+        }
+        guard.insert(key, compiled.clone());
+        compiled
     }
 
     /// Load or hot-reload the Virtual Ontology overlay (or auto-draft in memory if no file is set),
@@ -289,8 +323,8 @@ impl RouterEngine {
             }
             return Ok(partial[0].clone());
         }
-        let avail: Vec<_> = models.iter().map(|m| m.model_name.as_str()).collect();
-        bail!("Model '{model_name}' not found. Available live models: {}", avail.join(", "))
+        let avail: Vec<&str> = models.iter().map(|m| m.model_name.as_str()).collect();
+        bail!("{}", format_not_found("Model", model_name, "live models", &avail))
     }
 
     /// Tool 1: `discover` — < 2 ms local FTS5 search across all live workspaces, auto-links, and KPI conflict radar.
@@ -347,7 +381,7 @@ impl RouterEngine {
         let kpi_conflicts = detect_kpi_conflicts(&models);
 
         let model_needle = model_filter.map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
-        let display_models: Vec<&ModelSchema> = models
+        let mut display_models: Vec<&ModelSchema> = models
             .iter()
             .filter(|m| match &model_needle {
                 Some(n) => m.model_name.to_lowercase().contains(n) || m.model_id.to_lowercase() == *n,
@@ -376,7 +410,8 @@ impl RouterEngine {
             Vec::new()
         };
 
-        // Hybrid FTS5 + Vector Spotlight: prune schemas to top matching measures/columns and recover typo/morph hits
+        // Hybrid FTS5 + Cached Vector Spotlight: prune schemas to top matching measures/columns,
+        // score each model for query relevance, and recover typo/morph hits in sub-millisecond time
         let mut seen_hit_keys: std::collections::HashSet<String> = hits
             .iter()
             .map(|h| {
@@ -392,11 +427,37 @@ impl RouterEngine {
         let mut pruned_by_model: std::collections::HashMap<String, vector::PrunedModelView> =
             std::collections::HashMap::new();
         if let Some(q) = query_clean {
+            let overlay_fp = vector::overlay_fingerprint(overlay.as_ref());
             for m in &display_models {
-                let (pruned, vhits) = vector::prune_model_for_query(m, overlay.as_ref(), q, 6, 12);
+                let compiled = self
+                    .get_compiled_spotlight(&user_hash, m, overlay.as_ref(), overlay_fp)
+                    .await;
+                let (pruned, vhits) = compiled.prune(q, 6, 12);
                 pruned_by_model.insert(m.model_id.clone(), pruned);
                 vector_hits.extend(vhits);
             }
+            // Rank models by governance tier (when --ontology is active) then Vector Spotlight relevance descending
+            let status_rank = |model_id: &str| -> u8 {
+                overlay
+                    .as_ref()
+                    .and_then(|ont| ont.models.iter().find(|om| om.model_id.eq_ignore_ascii_case(model_id)))
+                    .map(|om| match om.status.as_str() {
+                        "certified" => 0,
+                        "promoted" => 1,
+                        "working" => 2,
+                        "deprecated" => 3,
+                        _ => 2,
+                    })
+                    .unwrap_or(2)
+            };
+            display_models.sort_by(|a, b| {
+                let sa = pruned_by_model.get(&a.model_id).map(|p| p.top_score).unwrap_or(0.0);
+                let sb = pruned_by_model.get(&b.model_id).map(|p| p.top_score).unwrap_or(0.0);
+                status_rank(&a.model_id)
+                    .cmp(&status_rank(&b.model_id))
+                    .then_with(|| sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal))
+                    .then((&a.workspace_name, &a.model_name).cmp(&(&b.workspace_name, &b.model_name)))
+            });
             vector_hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
             for vh in vector_hits.into_iter().take(15) {
                 let key = format!(
@@ -505,6 +566,7 @@ impl RouterEngine {
                 }
                 if let Some(pruned) = pruned_opt {
                     item["spotlight_pruned"] = json!(true);
+                    item["spotlight_score"] = json!(pruned.top_score);
                     item["token_reduction_pct"] = json!(pruned.token_reduction_pct);
                     if let Some(da) = &pruned.date_axis {
                         item["date_axis"] = json!(da);
@@ -1036,12 +1098,7 @@ impl RouterEngine {
                     return json!({
                         "ok": false,
                         "model": schema.model_name,
-                        "error": format!(
-                            "Measure '{}' not found in '{}'. Available measures: {}",
-                            m,
-                            schema.model_name,
-                            avail.join(", ")
-                        ),
+                        "error": format_not_found("Measure", m, &schema.model_name, &avail),
                         "elapsed_ms": elapsed_ms(t0),
                     });
                 }
@@ -1317,11 +1374,7 @@ impl RouterEngine {
                     .filter(|x| !x.is_hidden)
                     .map(|x| x.name.as_str())
                     .collect();
-                anyhow!(
-                    "Measure '{measure_name}' not found in '{}'. Available measures: {}",
-                    schema.model_name,
-                    avail.join(", ")
-                )
+                anyhow!("{}", format_not_found("Measure", measure_name, &schema.model_name, &avail))
             })?
             .clone();
 
@@ -1986,13 +2039,8 @@ fn resolve_schema_column(schema: &ModelSchema, table: &str, column: &str) -> Res
         .map(|c| c.name.as_str())
         .collect();
     if !table_cols.is_empty() {
-        bail!(
-            "Column '{}' not found in table '{}' of '{}'. Available columns: {}",
-            column,
-            table,
-            schema.model_name,
-            table_cols.join(", ")
-        );
+        let ctx = format!("table '{}' of '{}'", table, schema.model_name);
+        bail!("{}", format_not_found("Column", column, &ctx, &table_cols));
     }
     let avail_tables: Vec<&str> = schema
         .tables
@@ -2000,12 +2048,37 @@ fn resolve_schema_column(schema: &ModelSchema, table: &str, column: &str) -> Res
         .filter(|t| !t.is_hidden)
         .map(|t| t.name.as_str())
         .collect();
-    bail!(
-        "Table '{}' not found in '{}'. Available tables: {}",
-        table,
-        schema.model_name,
-        avail_tables.join(", ")
-    );
+    bail!("{}", format_not_found("Table", table, &schema.model_name, &avail_tables));
+}
+
+fn format_not_found(kind: &str, requested: &str, scope: &str, candidates: &[&str]) -> String {
+    let suggestions = vector::suggest_similar(requested, candidates, 3);
+    let hint = if suggestions.is_empty() {
+        String::new()
+    } else {
+        let quoted: Vec<String> = suggestions.into_iter().map(|s| format!("'{s}'")).collect();
+        format!(" Did you mean: {}?", quoted.join(", "))
+    };
+    let label = match kind {
+        "Model" => "live models",
+        "Measure" => "measures",
+        "Column" => "columns",
+        "Table" => "tables",
+        _ => "options",
+    };
+    let cap = 25usize;
+    let listed = if candidates.len() > cap {
+        format!("{}, ... (+{} more)", candidates[..cap].join(", "), candidates.len() - cap)
+    } else {
+        candidates.join(", ")
+    };
+    if kind == "Model" {
+        format!("Model '{requested}' not found.{hint} Available {label}: {listed}")
+    } else if kind == "Column" {
+        format!("Column '{requested}' not found in {scope}.{hint} Available {label}: {listed}")
+    } else {
+        format!("{kind} '{requested}' not found in '{scope}'.{hint} Available {label}: {listed}")
+    }
 }
 
 fn filter_by_ws(models: Vec<ModelSchema>, ws_filter: Option<&str>) -> Vec<ModelSchema> {

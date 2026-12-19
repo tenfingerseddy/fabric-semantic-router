@@ -1,8 +1,11 @@
 # Changelog
 
-## Unreleased
+## v0.6.0 (2026-12-19)
 
-- Added pure-Rust quantized **Hybrid FTS5 + Vector Spotlight** engine (`src/vector.rs`, `g476.vector-spotlight.v1`, `fnv1a-word2-tri1-int8`, 256 dims, zero model weights, `0.5 ms` lookup): prunes wide schemas during `discover(query)` (`-66%` to `-82%` prompt tokens while preserving a Date axis), recovers typos/morph variants (`"utilis"` -> `Utilization %`), auto-heals filter typos (`"montain"` -> `"Mountain"`, `"regin-a"` -> `"Region-A"`) inside user-scoped RLS `dim_cache`, and exports compact `g476.vector-spotlight.v1` JSON via `export --format spotlight --model <NAME>`.
+- Added cached in-memory pre-compiled `CompiledSpotlight` vector engine (keyed per user, model refresh generation, and Virtual Ontology fingerprint) eliminating re-tokenization and base64 decode overhead on repeated `discover(query)` calls (`< 1 ms` warm lookup; `50`-model / `1,500`-field scan in `<= 3 ms`).
+- Added model-level `spotlight_score` relevance ranking in `discover(query)` so the most relevant model surfaces at `models[0]` within its governance tier (`certified` > `promoted` > `working` > `deprecated`).
+- Added pure-Rust vector `Did you mean?` typo suggestions (`vector::suggest_similar`) across pre-flight measure, column, table, and model validation errors in `query`, `explain`, and `peek` (`0` wasted Fabric HTTP calls), capping wide available-item dumps at 25 entries.
+- Added pure-Rust quantized **Hybrid FTS5 + Vector Spotlight** engine (`src/vector.rs`, `g476.vector-spotlight.v1`, `fnv1a-word2-tri1-int8`, 256 dims, zero model weights, `< 1 ms` lookup): prunes wide schemas during `discover(query)` (`-66%` to `-82%` prompt tokens while preserving a Date axis), recovers typos/morph variants (`"utilis"` -> `Utilization %`), auto-heals filter typos (`"montain"` -> `"Mountain"`, `"regin-a"` -> `"Region-A"`) inside user-scoped RLS `dim_cache`, and exports compact `g476.vector-spotlight.v1` JSON via `export --format spotlight --model <NAME>`.
 - Added compact `columns_by_table` (skipping hidden and internal `RowNumber-*` columns) and optional `model` filtering to `discover` (MCP + HTTP `/v1/discover`) so AI agents see real table/column names on Turn 1 without extra `INFO.VIEW.COLUMNS()` round-trips.
 - Stripped empty JSON boilerplate keys (`matches`, `ontology_matches`, `warnings`, `resolved_filters`, `resolved_measures`, `bridged_from`) from clean `discover` and `query` responses to reduce LLM context tokens.
 - Added reusable live Microsoft Fabric speed & fidelity benchmark harness (`bench/live_bench.py` + `bench/README.md`) to compare serial Power BI REST calls against `fabric-semantic-router` (cold & warm) on any live workspace.
@@ -10,7 +13,7 @@
 - Switched MCP `tools/call` output to compact single-line JSON and trimmed verbose schema descriptions + empty fields in `discover` to cut LLM token overhead.
 - Made `resolve_model` governance-aware under `--ontology`: partial model name matches now route to the highest-trust model (`certified` > `promoted` > `working` > `deprecated`) instead of alphabetical order, and querying a `deprecated` model attaches a clear warning.
 - Added pre-flight `sort_by` projection validation in `build_structured_dax` (`0` wasted Fabric HTTP calls when `sort_by` references an unprojected measure or column) and cleaned up plain-English statements for zero-value ops (`is_blank`, `is_not_blank`).
-- Expanded automated release verification suite to `88 / 88` checks (`0` clippy warnings).
+- Expanded automated release verification suite to `94 / 94` checks (`0` clippy warnings).
 
 ## v0.5.0 (2026-12-19)
 

@@ -80,9 +80,48 @@ pub struct PrunedModelView {
     pub pruned_measures: Vec<String>,
     pub pruned_columns: Vec<String>,
     pub date_axis: Option<String>,
+    pub top_score: f64,
     pub full_tokens: usize,
     pub pruned_tokens: usize,
     pub token_reduction_pct: f64,
+}
+
+#[derive(Clone, Debug)]
+struct CompiledMeasure {
+    name: String,
+    table: String,
+    description: String,
+    vec: [i8; SPOTLIGHT_DIMS],
+    phrases: Vec<Vec<String>>,
+    words: Vec<String>,
+    table_tokens: Vec<String>,
+    char_len: usize,
+}
+
+#[derive(Clone, Debug)]
+struct CompiledColumn {
+    id: String,
+    name: String,
+    table: String,
+    is_date: bool,
+    description: String,
+    vec: [i8; SPOTLIGHT_DIMS],
+    phrases: Vec<Vec<String>>,
+    words: Vec<String>,
+    table_tokens: Vec<String>,
+    char_len: usize,
+}
+
+/// Pre-compiled in-memory Vector Spotlight index for one Semantic Model.
+/// Holds raw `[i8; 256]` vectors and pre-tokenized phrases/words so repeated `discover(query)` calls
+/// execute pure integer dot products with zero re-tokenization and zero base64 decode overhead.
+#[derive(Clone, Debug)]
+pub struct CompiledSpotlight {
+    model_name: String,
+    workspace_name: String,
+    measures: Vec<CompiledMeasure>,
+    columns: Vec<CompiledColumn>,
+    full_chars: usize,
 }
 
 fn is_stopword(tok: &str) -> bool {
@@ -240,50 +279,10 @@ fn has_phrase(q_tokens: &[String], phrase: &[String]) -> bool {
     n > 0 && q_tokens.windows(n).any(|w| w == phrase)
 }
 
-fn score_field(
-    vec: &[i8; SPOTLIGHT_DIMS],
-    name: &str,
-    synonyms: &[String],
-    table: &str,
-    q_vec: &[i8; SPOTLIGHT_DIMS],
-    q_tokens: &[String],
-    q_set: &HashSet<&str>,
-) -> f64 {
-    let dot = dot_i8(q_vec, vec) as f64;
-    let mut phrases: Vec<Vec<String>> = Vec::with_capacity(1 + synonyms.len());
-    phrases.push(tokenize(name));
-    for s in synonyms {
-        phrases.push(tokenize(s));
-    }
-    let mut best = 0usize;
-    for p in &phrases {
-        if p.len() > best && has_phrase(q_tokens, p) {
-            best = p.len();
-        }
-    }
-    let phrase_bonus = if best > 0 { 1.0 + 0.1 * (best as f64) } else { 0.0 };
-    let words: HashSet<String> = phrases
-        .iter()
-        .flatten()
-        .filter(|t| !is_stopword(t))
-        .cloned()
-        .collect();
-    let overlap = if words.is_empty() {
-        0.0
-    } else {
-        let hits = words.iter().filter(|w| q_set.contains(w.as_str())).count();
-        hits as f64 / words.len() as f64
-    };
-    let table_bonus = if tokenize(table).iter().any(|t| q_set.contains(t.as_str())) {
-        0.1
-    } else {
-        0.0
-    };
-    dot / 16129.0 + phrase_bonus + overlap * 0.5 + table_bonus
-}
-
-/// Compile a live `ModelSchema` (+ optional Virtual Ontology synonyms) into a `g476.vector-spotlight.v1` index.
-pub fn compile_model_spotlight(schema: &ModelSchema, ont: Option<&VirtualOntology>) -> SpotlightIndex {
+fn build_synonym_maps(
+    schema: &ModelSchema,
+    ont: Option<&VirtualOntology>,
+) -> (HashMap<String, Vec<String>>, HashMap<String, Vec<String>>) {
     let mut syn_by_measure: HashMap<String, Vec<String>> = HashMap::new();
     let mut syn_by_col: HashMap<String, Vec<String>> = HashMap::new();
     if let Some(o) = ont {
@@ -309,6 +308,300 @@ pub fn compile_model_spotlight(schema: &ModelSchema, ont: Option<&VirtualOntolog
             }
         }
     }
+    (syn_by_measure, syn_by_col)
+}
+
+fn precompute_field_tokens(name: &str, synonyms: &[String], table: &str) -> (Vec<Vec<String>>, Vec<String>, Vec<String>) {
+    let mut phrases: Vec<Vec<String>> = Vec::with_capacity(1 + synonyms.len());
+    phrases.push(tokenize(name));
+    for s in synonyms {
+        phrases.push(tokenize(s));
+    }
+    let mut seen = HashSet::new();
+    let mut words = Vec::new();
+    for p in &phrases {
+        for t in p {
+            if !is_stopword(t) && seen.insert(t.clone()) {
+                words.push(t.clone());
+            }
+        }
+    }
+    let table_tokens = tokenize(table);
+    (phrases, words, table_tokens)
+}
+
+#[inline]
+fn score_compiled_field(
+    vec: &[i8; SPOTLIGHT_DIMS],
+    phrases: &[Vec<String>],
+    words: &[String],
+    table_tokens: &[String],
+    q_vec: &[i8; SPOTLIGHT_DIMS],
+    q_tokens: &[String],
+    q_set: &HashSet<&str>,
+) -> f64 {
+    let dot = dot_i8(q_vec, vec) as f64;
+    let mut best = 0usize;
+    for p in phrases {
+        if p.len() > best && has_phrase(q_tokens, p) {
+            best = p.len();
+        }
+    }
+    let phrase_bonus = if best > 0 { 1.0 + 0.1 * (best as f64) } else { 0.0 };
+    let overlap = if words.is_empty() {
+        0.0
+    } else {
+        let hits = words.iter().filter(|w| q_set.contains(w.as_str())).count();
+        hits as f64 / words.len() as f64
+    };
+    let table_bonus = if table_tokens.iter().any(|t| q_set.contains(t.as_str())) {
+        0.1
+    } else {
+        0.0
+    };
+    dot / 16129.0 + phrase_bonus + overlap * 0.5 + table_bonus
+}
+
+/// Fast deterministic fingerprint for an optional Virtual Ontology overlay so cached
+/// `CompiledSpotlight` instances invalidate immediately when synonyms or bindings change.
+pub fn overlay_fingerprint(ont: Option<&VirtualOntology>) -> u64 {
+    let Some(o) = ont else {
+        return 0;
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |s: &str| {
+        for &b in s.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for m in &o.metrics {
+        mix(&m.id);
+        mix(&m.name);
+        for s in &m.synonyms {
+            mix(s);
+        }
+        for b in &m.bindings {
+            mix(&b.model_id);
+            mix(&b.measure);
+        }
+    }
+    for c in &o.concepts {
+        mix(&c.id);
+        mix(&c.name);
+        for s in &c.synonyms {
+            mix(s);
+        }
+        for b in &c.bindings {
+            mix(&b.model_id);
+            mix(&b.table);
+            mix(&b.key_column);
+        }
+    }
+    h
+}
+
+impl CompiledSpotlight {
+    /// Compile a live `ModelSchema` (+ optional ontology synonyms) into a fast in-memory vector index.
+    pub fn compile(schema: &ModelSchema, ont: Option<&VirtualOntology>) -> Self {
+        let (mut syn_by_measure, mut syn_by_col) = build_synonym_maps(schema, ont);
+
+        let mut measures = Vec::new();
+        let mut seen_m = HashSet::new();
+        let mut full_chars = 0usize;
+        for m in &schema.measures {
+            if m.is_hidden || !seen_m.insert(m.name.to_lowercase()) {
+                continue;
+            }
+            let desc: String = m.description.trim().chars().take(MAX_DESCRIPTION).collect();
+            let syns = syn_by_measure.remove(&m.name.to_lowercase()).unwrap_or_default();
+            let vec = encode_field(&m.name, &syns, &m.table, &desc);
+            let (phrases, words, table_tokens) = precompute_field_tokens(&m.name, &syns, &m.table);
+            let char_len = m.name.len() + m.table.len() + desc.len() + 24;
+            full_chars += char_len;
+            measures.push(CompiledMeasure {
+                name: m.name.clone(),
+                table: m.table.clone(),
+                description: desc,
+                vec,
+                phrases,
+                words,
+                table_tokens,
+                char_len,
+            });
+        }
+
+        let mut columns = Vec::new();
+        let mut seen_c = HashSet::new();
+        for c in &schema.columns {
+            if c.is_hidden || c.name.starts_with("RowNumber-") {
+                continue;
+            }
+            let cid = format!("{}[{}]", c.table, c.name);
+            if !seen_c.insert(cid.to_lowercase()) {
+                continue;
+            }
+            let desc: String = c.description.trim().chars().take(MAX_DESCRIPTION).collect();
+            let syns = syn_by_col.remove(&cid.to_lowercase()).unwrap_or_default();
+            let vec = encode_field(&c.name, &syns, &c.table, &desc);
+            let (phrases, words, table_tokens) = precompute_field_tokens(&c.name, &syns, &c.table);
+            let char_len = cid.len() + c.data_type.len() + desc.len() + 20;
+            full_chars += char_len;
+            columns.push(CompiledColumn {
+                id: cid,
+                name: c.name.clone(),
+                table: c.table.clone(),
+                is_date: is_date_col(&c.name, &c.table, &c.data_type),
+                description: desc,
+                vec,
+                phrases,
+                words,
+                table_tokens,
+                char_len,
+            });
+        }
+
+        Self {
+            model_name: schema.model_name.clone(),
+            workspace_name: schema.workspace_name.clone(),
+            measures,
+            columns,
+            full_chars,
+        }
+    }
+
+    /// Prune this pre-compiled model to top-K measures & top-K columns (preserving a Date axis)
+    /// using zero-allocation integer dot products.
+    pub fn prune(
+        &self,
+        query: &str,
+        top_measures: usize,
+        top_columns: usize,
+    ) -> (PrunedModelView, Vec<SpotlightHit>) {
+        let q_tokens = tokenize(query);
+        let q_vec = encode_query(query);
+        let q_set: HashSet<&str> = q_tokens
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !is_stopword(t))
+            .collect();
+
+        let mut m_scored: Vec<(usize, f64)> = self
+            .measures
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                (
+                    i,
+                    score_compiled_field(
+                        &m.vec,
+                        &m.phrases,
+                        &m.words,
+                        &m.table_tokens,
+                        &q_vec,
+                        &q_tokens,
+                        &q_set,
+                    ),
+                )
+            })
+            .collect();
+        m_scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+
+        let mut c_scored: Vec<(usize, f64)> = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                (
+                    i,
+                    score_compiled_field(
+                        &c.vec,
+                        &c.phrases,
+                        &c.words,
+                        &c.table_tokens,
+                        &q_vec,
+                        &q_tokens,
+                        &q_set,
+                    ),
+                )
+            })
+            .collect();
+        c_scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+
+        let raw_top = m_scored
+            .first()
+            .map(|(_, s)| *s)
+            .unwrap_or(0.0)
+            .max(c_scored.first().map(|(_, s)| *s).unwrap_or(0.0));
+        let top_score = (raw_top.max(0.0) * 1000.0).round() / 1000.0;
+
+        let kept_m_idx: Vec<usize> = m_scored.iter().take(top_measures).map(|(i, _)| *i).collect();
+        let mut kept_c_idx: Vec<usize> = c_scored.iter().take(top_columns).map(|(i, _)| *i).collect();
+
+        let mut date_axis: Option<String> = None;
+        if !kept_c_idx.iter().any(|&i| self.columns[i].is_date) {
+            if let Some((di, _)) = c_scored.iter().find(|(i, _)| self.columns[*i].is_date) {
+                kept_c_idx.push(*di);
+                date_axis = Some(self.columns[*di].id.clone());
+            }
+        }
+
+        let pruned_chars: usize = kept_m_idx.iter().map(|&i| self.measures[i].char_len).sum::<usize>()
+            + kept_c_idx.iter().map(|&i| self.columns[i].char_len).sum::<usize>();
+        let full_tokens = self.full_chars.div_ceil(4).max(1);
+        let pruned_tokens = pruned_chars.div_ceil(4).max(1);
+        let reduction = ((1.0 - (pruned_tokens as f64 / full_tokens as f64)).max(0.0) * 1000.0).round() / 10.0;
+
+        let mut hits = Vec::new();
+        for &(i, sc) in m_scored.iter().take(6) {
+            if sc >= 0.28 {
+                let m = &self.measures[i];
+                hits.push(SpotlightHit {
+                    model_name: self.model_name.clone(),
+                    workspace_name: self.workspace_name.clone(),
+                    object_kind: "measure".into(),
+                    table_name: m.table.clone(),
+                    object_name: m.name.clone(),
+                    description: m.description.clone(),
+                    score: (sc * 1000.0).round() / 1000.0,
+                });
+            }
+        }
+        for &(i, sc) in c_scored.iter().take(6) {
+            if sc >= 0.28 {
+                let c = &self.columns[i];
+                hits.push(SpotlightHit {
+                    model_name: self.model_name.clone(),
+                    workspace_name: self.workspace_name.clone(),
+                    object_kind: "column".into(),
+                    table_name: c.table.clone(),
+                    object_name: c.name.clone(),
+                    description: c.description.clone(),
+                    score: (sc * 1000.0).round() / 1000.0,
+                });
+            }
+        }
+
+        (
+            PrunedModelView {
+                pruned_measures: kept_m_idx.into_iter().map(|i| self.measures[i].name.clone()).collect(),
+                pruned_columns: kept_c_idx.into_iter().map(|i| self.columns[i].id.clone()).collect(),
+                date_axis,
+                top_score,
+                full_tokens,
+                pruned_tokens,
+                token_reduction_pct: reduction,
+            },
+            hits,
+        )
+    }
+}
+
+/// Compile a live `ModelSchema` (+ optional Virtual Ontology synonyms) into a `g476.vector-spotlight.v1` index.
+pub fn compile_model_spotlight(schema: &ModelSchema, ont: Option<&VirtualOntology>) -> SpotlightIndex {
+    let (mut syn_by_measure, mut syn_by_col) = build_synonym_maps(schema, ont);
 
     let mut measures = Vec::new();
     let mut seen_m = HashSet::new();
@@ -391,117 +684,7 @@ pub fn prune_model_for_query(
     top_measures: usize,
     top_columns: usize,
 ) -> (PrunedModelView, Vec<SpotlightHit>) {
-    let idx = compile_model_spotlight(schema, ont);
-    let q_tokens = tokenize(query);
-    let q_vec = encode_query(query);
-    let q_set: HashSet<&str> = q_tokens
-        .iter()
-        .map(String::as_str)
-        .filter(|t| !is_stopword(t))
-        .collect();
-
-    let mut m_scored: Vec<(usize, f64)> = idx
-        .measures
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            let v = decode_vector_b64(&m.v).unwrap_or([0; SPOTLIGHT_DIMS]);
-            (i, score_field(&v, &m.name, &m.synonyms, &m.table, &q_vec, &q_tokens, &q_set))
-        })
-        .collect();
-    m_scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
-
-    let mut c_scored: Vec<(usize, f64)> = idx
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let v = decode_vector_b64(&c.v).unwrap_or([0; SPOTLIGHT_DIMS]);
-            (i, score_field(&v, &c.name, &c.synonyms, &c.table, &q_vec, &q_tokens, &q_set))
-        })
-        .collect();
-    c_scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
-
-    let kept_m_idx: Vec<usize> = m_scored.iter().take(top_measures).map(|(i, _)| *i).collect();
-    let mut kept_c_idx: Vec<usize> = c_scored.iter().take(top_columns).map(|(i, _)| *i).collect();
-
-    let mut date_axis: Option<String> = None;
-    if !kept_c_idx.iter().any(|&i| idx.columns[i].is_date) {
-        if let Some((di, _)) = c_scored.iter().find(|(i, _)| idx.columns[*i].is_date) {
-            kept_c_idx.push(*di);
-            date_axis = Some(idx.columns[*di].id.clone());
-        }
-    }
-
-    let full_chars: usize = idx
-        .measures
-        .iter()
-        .map(|m| m.name.len() + m.table.len() + m.description.len() + 24)
-        .sum::<usize>()
-        + idx
-            .columns
-            .iter()
-            .map(|c| c.id.len() + c.data_type.len() + c.description.len() + 20)
-            .sum::<usize>();
-    let pruned_chars: usize = kept_m_idx
-        .iter()
-        .map(|&i| {
-            let m = &idx.measures[i];
-            m.name.len() + m.table.len() + m.description.len() + 24
-        })
-        .sum::<usize>()
-        + kept_c_idx
-            .iter()
-            .map(|&i| {
-                let c = &idx.columns[i];
-                c.id.len() + c.data_type.len() + c.description.len() + 20
-            })
-            .sum::<usize>();
-    let full_tokens = full_chars.div_ceil(4).max(1);
-    let pruned_tokens = pruned_chars.div_ceil(4).max(1);
-    let reduction = ((1.0 - (pruned_tokens as f64 / full_tokens as f64)).max(0.0) * 1000.0).round() / 10.0;
-
-    let mut hits = Vec::new();
-    for &(i, sc) in m_scored.iter().take(6) {
-        if sc >= 0.28 {
-            let m = &idx.measures[i];
-            hits.push(SpotlightHit {
-                model_name: schema.model_name.clone(),
-                workspace_name: schema.workspace_name.clone(),
-                object_kind: "measure".into(),
-                table_name: m.table.clone(),
-                object_name: m.name.clone(),
-                description: m.description.clone(),
-                score: (sc * 1000.0).round() / 1000.0,
-            });
-        }
-    }
-    for &(i, sc) in c_scored.iter().take(6) {
-        if sc >= 0.28 {
-            let c = &idx.columns[i];
-            hits.push(SpotlightHit {
-                model_name: schema.model_name.clone(),
-                workspace_name: schema.workspace_name.clone(),
-                object_kind: "column".into(),
-                table_name: c.table.clone(),
-                object_name: c.name.clone(),
-                description: c.description.clone(),
-                score: (sc * 1000.0).round() / 1000.0,
-            });
-        }
-    }
-
-    (
-        PrunedModelView {
-            pruned_measures: kept_m_idx.into_iter().map(|i| idx.measures[i].name.clone()).collect(),
-            pruned_columns: kept_c_idx.into_iter().map(|i| idx.columns[i].id.clone()).collect(),
-            date_axis,
-            full_tokens,
-            pruned_tokens,
-            token_reduction_pct: reduction,
-        },
-        hits,
-    )
+    CompiledSpotlight::compile(schema, ont).prune(query, top_measures, top_columns)
 }
 
 fn encode_trigrams(text: &str) -> [i8; SPOTLIGHT_DIMS] {
@@ -554,6 +737,36 @@ pub fn best_vector_value_match<'a>(needle: &str, candidates: &[&'a str]) -> Opti
         Some((val, sc)) if sc >= 0.45 && (candidates.len() == 1 || sc - second >= 0.12) => Some(val),
         _ => None,
     }
+}
+
+/// Rank top-K closest measure, column, table, or model names for actionable "Did you mean?" hints
+/// on pre-flight typos using pure-Rust trigram vector cosine + normalized prefix/substring boost.
+pub fn suggest_similar<'a>(needle: &str, candidates: &[&'a str], limit: usize) -> Vec<&'a str> {
+    let trimmed = needle.trim();
+    if trimmed.len() < 2 || candidates.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let norm_needle = trimmed.to_lowercase();
+    let qv = encode_trigrams(trimmed);
+    let mut scored: Vec<(usize, &'a str, f64)> = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &cand)| {
+            let cv = encode_trigrams(cand);
+            let mut sim = (dot_i8(&qv, &cv) as f64) / 16129.0;
+            let nc = cand.to_lowercase();
+            if nc.contains(&norm_needle) || norm_needle.contains(&nc) {
+                sim += 0.18;
+            }
+            if sim >= 0.25 {
+                Some((i, cand, sim))
+            } else {
+                None
+            }
+        })
+        .collect();
+    scored.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+    scored.into_iter().take(limit).map(|(_, c, _)| c).collect()
 }
 
 pub fn export_spotlight_json(schema: &ModelSchema, ont: Option<&VirtualOntology>) -> Value {
