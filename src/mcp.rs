@@ -161,7 +161,7 @@ pub async fn handle_rpc(engine: &RouterEngine, req: &Value) -> Option<Value> {
                     "protocolVersion": negotiated,
                     "capabilities": { "tools": {} },
                     "serverInfo": {
-                        "name": "fabric-semantic-router",
+                        "name": "open-fabric-ontology",
                         "version": env!("CARGO_PKG_VERSION")
                     }
                 }

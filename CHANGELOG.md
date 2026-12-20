@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## v1.1.0 (2026-12-21)
 
+- Renamed repository, Rust crate, compiled binary, CLI, MCP `serverInfo`, HTTP `/health`, and JSON Schema `$id`s to **`open-fabric-ontology`** (`https://github.com/tenfingerseddy/open-fabric-ontology`) and standardized the Vector Spotlight schema tag to `open-fabric-ontology.spotlight.v1`.
 - Added atomic sub-second OneLake ontology rollback (`rollback <onelake://...> [--to-version <ver>]` CLI + `POST /v1/ontology/rollback` HTTP sidecar): validates the target immutable snapshot before flipping `current.json` with `If-Match` concurrency and appends a `kind: "rollback"` audit event in `events/`.
 - Added bounded `429/502/503/504` (honoring `Retry-After`) and transient connect/timeout retries (`onelake_send_with_retry`) across shared OneLake and HTTPS ontology reads.
+- Added automated OSS privacy guardrail in `eval.sh` checking all tracked files and commit messages.
 - Expanded automated release verification suite to `135 / 135` checks (`0` clippy warnings).
 
 ## v1.0.0 (2026-12-21)
@@ -35,7 +37,7 @@
 
 - Upgraded same-grain DAX query fusion in `query_batch` to canonicalize quotes, casing, `group_by` order, and `filters` order so semantically identical batch queries fuse into 1 HTTP call, and added partial-failure isolation so one typo slot falls back cleanly without poisoning valid sibling queries.
 - Fixed silent 0-row lowercase `key_column` bug in `cross_model_filter` by adding pre-flight schema validation and case canonicalization across `table`, `key_column`, `parent_column`, and source `filters` (`0` wasted Fabric HTTP calls + vector `Did you mean?` hints on typos).
-- Added `POST /v1/spotlight` (exporting schema-valid `g476.vector-spotlight.v1` JSON) and per-request OBO `Authorization: Bearer` scoping across all `/v1/ontology/*` routes on the local `--http` sidecar.
+- Added `POST /v1/spotlight` (exporting schema-valid `open-fabric-ontology.spotlight.v1` JSON) and per-request OBO `Authorization: Bearer` scoping across all `/v1/ontology/*` routes on the local `--http` sidecar.
 - Added flexible JSON filter value coercion (`FilterSpec.values` now accepts JSON integers, floats, booleans, scalars, and the singular `"value"` alias) so AI agents never fail deserialization when filtering numeric years (`[2025]`) or booleans (`[true]`).
 - Fixed DAX literal formatting for ISO `DateTime` timestamps returned by `peek` (`"2025-01-15T00:00:00"` -> `DATE(2025, 1, 15)`, non-midnight -> `DATE(...) + TIME(...)`) and Boolean columns (`TRUE()` / `FALSE()` instead of quoted text strings).
 - Added native `not_contains` (`NOT(CONTAINSSTRING(...))`) and `ends_with` (`RIGHT(..., LEN(...))`) text filter operators, expanded non-additive DAX guards to cover statistical/ranking functions (`STDEV`, `VAR.S`, `VAR.P`, `VARX`, `RANKX`, `GEOMEAN`), and canonicalized lowercase `sort_by` measures in `build_structured_dax`.
@@ -47,7 +49,7 @@
 - Added cached in-memory pre-compiled `CompiledSpotlight` vector engine (keyed per user, model refresh generation, and Virtual Ontology fingerprint) eliminating re-tokenization and base64 decode overhead on repeated `discover(query)` calls (`< 1 ms` warm lookup; `50`-model / `1,500`-field scan in `<= 3 ms`).
 - Added model-level `spotlight_score` relevance ranking in `discover(query)` so the most relevant model surfaces at `models[0]` within its governance tier (`certified` > `promoted` > `working` > `deprecated`).
 - Added pure-Rust vector `Did you mean?` typo suggestions (`vector::suggest_similar`) across pre-flight measure, column, table, and model validation errors in `query`, `explain`, and `peek` (`0` wasted Fabric HTTP calls), capping wide available-item dumps at 25 entries.
-- Added pure-Rust quantized **Hybrid FTS5 + Vector Spotlight** engine (`src/vector.rs`, `g476.vector-spotlight.v1`, `fnv1a-word2-tri1-int8`, 256 dims, zero model weights, `< 1 ms` lookup): prunes wide schemas during `discover(query)` (`-66%` to `-82%` prompt tokens while preserving a Date axis), recovers typos/morph variants (`"utilis"` -> `Utilization %`), auto-heals filter typos (`"montain"` -> `"Mountain"`, `"regin-a"` -> `"Region-A"`) inside user-scoped RLS `dim_cache`, and exports compact `g476.vector-spotlight.v1` JSON via `export --format spotlight --model <NAME>`.
+- Added pure-Rust quantized **Hybrid FTS5 + Vector Spotlight** engine (`src/vector.rs`, `fnv1a-word2-tri1-int8`, 256 dims, zero model weights, `< 1 ms` lookup): prunes wide schemas during `discover(query)` (`-66%` to `-82%` prompt tokens while preserving a Date axis), recovers typos/morph variants (`"utilis"` -> `Utilization %`), auto-heals filter typos (`"montain"` -> `"Mountain"`, `"regin-a"` -> `"Region-A"`) inside user-scoped RLS `dim_cache`, and exports compact Vector Spotlight JSON via `export --format spotlight --model <NAME>`.
 - Added compact `columns_by_table` (skipping hidden and internal `RowNumber-*` columns) and optional `model` filtering to `discover` (MCP + HTTP `/v1/discover`) so AI agents see real table/column names on Turn 1 without extra `INFO.VIEW.COLUMNS()` round-trips.
 - Stripped empty JSON boilerplate keys (`matches`, `ontology_matches`, `warnings`, `resolved_filters`, `resolved_measures`, `bridged_from`) from clean `discover` and `query` responses to reduce LLM context tokens.
 - Added reusable live Microsoft Fabric speed & fidelity benchmark harness (`bench/live_bench.py` + `bench/README.md`) to compare serial Power BI REST calls against `fabric-semantic-router` (cold & warm) on any live workspace.

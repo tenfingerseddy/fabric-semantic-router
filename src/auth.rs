@@ -142,7 +142,7 @@ impl AuthProvider {
             }
         }
 
-        // 3. Saved disk refresh token from `fabric-semantic-router login`
+        // 3. Saved disk refresh token from `open-fabric-ontology login`
         if let Some(tok) = self.try_disk_refresh(resource).await? {
             return Ok(tok);
         }
@@ -362,11 +362,11 @@ impl AuthProvider {
                 "tsv",
             ])
             .output()
-            .context("Failed to run `az`. Run `fabric-semantic-router login` or set FABRIC_CLIENT_ID/SECRET/TENANT_ID.")?;
+            .context("Failed to run `az`. Run `open-fabric-ontology login` or set FABRIC_CLIENT_ID/SECRET/TENANT_ID.")?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             bail!(
-                "Not signed in to Fabric ({}). Run `fabric-semantic-router login` or `az login`.",
+                "Not signed in to Fabric ({}). Run `open-fabric-ontology login` or `az login`.",
                 err.lines().next().unwrap_or("az failed")
             );
         }
@@ -431,7 +431,7 @@ fn token_store_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home)
         .join(".cache")
-        .join("fabric-semantic-router")
+        .join("open-fabric-ontology")
         .join("tokens.json")
 }
 

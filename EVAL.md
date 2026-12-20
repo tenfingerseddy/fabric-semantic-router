@@ -1,4 +1,4 @@
-# Fabric Semantic Router - What Good Looks Like (Eval)
+# Open Fabric Ontology - What Good Looks Like (Eval)
 
 Run command: `./eval.sh` (exits 0 on pass and prints a concise JSON summary).
 Optional live check: `FABRIC_LIVE_TEST=1 FABRIC_WORKSPACE="MyWorkspace" ./eval.sh` runs real cold-vs-warm checks against live Microsoft Fabric.

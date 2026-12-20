@@ -1,6 +1,6 @@
 # Live Microsoft Fabric Benchmark Harness
 
-Run `bench/live_bench.py` against any live Microsoft Fabric workspace to compare serial Power BI REST calls against `fabric-semantic-router` (cold and warm) on your own capacity.
+Run `bench/live_bench.py` against any live Microsoft Fabric workspace to compare serial Power BI REST calls against `open-fabric-ontology` (cold and warm) on your own capacity.
 
 ## Usage
 

@@ -1,4 +1,4 @@
-//! Pure-Rust quantized Vector Spotlight engine (`g476.vector-spotlight.v1`, `fnv1a-word2-tri1-int8`, 256 dims).
+//! Pure-Rust quantized Vector Spotlight engine (`open-fabric-ontology.spotlight.v1`, `fnv1a-word2-tri1-int8`, 256 dims).
 //! Zero model weights, zero C++/ONNX dependencies, sub-millisecond (< 0.2 ms) schema pruning,
 //! typo-tolerant hybrid lookup alongside SQLite FTS5, and trigram fuzzy value resolution.
 
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
-pub const SPOTLIGHT_SCHEMA_TAG: &str = "g476.vector-spotlight.v1";
+pub const SPOTLIGHT_SCHEMA_TAG: &str = "open-fabric-ontology.spotlight.v1";
 pub const SPOTLIGHT_ENCODER: &str = "fnv1a-word2-tri1-int8";
 pub const SPOTLIGHT_DIMS: usize = 256;
 const MAX_DESCRIPTION: usize = 200;
@@ -599,7 +599,7 @@ impl CompiledSpotlight {
     }
 }
 
-/// Compile a live `ModelSchema` (+ optional Virtual Ontology synonyms) into a `g476.vector-spotlight.v1` index.
+/// Compile a live `ModelSchema` (+ optional Virtual Ontology synonyms) into an `open-fabric-ontology.spotlight.v1` index.
 pub fn compile_model_spotlight(schema: &ModelSchema, ont: Option<&VirtualOntology>) -> SpotlightIndex {
     let (mut syn_by_measure, mut syn_by_col) = build_synonym_maps(schema, ont);
 

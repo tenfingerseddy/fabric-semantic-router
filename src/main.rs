@@ -1,20 +1,20 @@
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use fabric_semantic_router::auth::AuthProvider;
-use fabric_semantic_router::cache::shared_cache;
-use fabric_semantic_router::engine::{RouterEngine, SingleQuerySpec};
-use fabric_semantic_router::fabric::FabricClient;
-use fabric_semantic_router::http::serve_http;
-use fabric_semantic_router::mcp::serve_stdio;
-use fabric_semantic_router::onelake::OntologySource;
-use fabric_semantic_router::ontology;
+use open_fabric_ontology::auth::AuthProvider;
+use open_fabric_ontology::cache::shared_cache;
+use open_fabric_ontology::engine::{RouterEngine, SingleQuerySpec};
+use open_fabric_ontology::fabric::FabricClient;
+use open_fabric_ontology::http::serve_http;
+use open_fabric_ontology::mcp::serve_stdio;
+use open_fabric_ontology::onelake::OntologySource;
+use open_fabric_ontology::ontology;
 use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
-    name = "fabric-semantic-router",
+    name = "open-fabric-ontology",
     version,
-    about = "Blazing-fast single-binary live MCP server across Microsoft Fabric Semantic Models."
+    about = "Open portable OneLake ontology + blazing-fast single-binary live MCP server across Microsoft Fabric Semantic Models."
 )]
 struct Cli {
     /// Optional workspace name or ID filter.
@@ -56,7 +56,7 @@ enum Cmd {
     },
     /// Export the Virtual Ontology or a model Vector Spotlight index (stateless, zero raw rows).
     Export {
-        /// Target format: ossie (Apache Ossie YAML) or spotlight (g476.vector-spotlight.v1 JSON).
+        /// Target format: ossie (Apache Ossie YAML) or spotlight (open-fabric-ontology.spotlight.v1 JSON).
         #[arg(long, default_value = "ossie")]
         format: String,
         /// Model name (required when --format spotlight).

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/tenfingerseddy/fabric-semantic-router/blob/main/schemas/virtual-ontology.v1.schema.json",
-  "title": "Virtual Ontology v1 (Served Runtime Snapshot)",
+  "$id": "https://github.com/tenfingerseddy/open-fabric-ontology/blob/main/schemas/virtual-ontology.v1.schema.json",
+  "title": "Open Fabric Ontology v1 (Served Runtime Snapshot)",
   "description": "Metadata-only, immutable, SHA-256 versioned cross-model semantic overlay for Microsoft Fabric Semantic Models. Zero raw data rows, zero raw DAX bodies, and zero unconfirmed AI drafts.",
   "type": "object",
   "additionalProperties": false,

@@ -22,7 +22,7 @@ for name in ("PLAN.md", "EVAL.md", "README.md"):
     if "\u2014" in text or "\u2013" in text:
         errors.append(f"{name} contains em/en dash")
 
-banned = re.compile(r"\b(graphicus|nexwave|omarchy|northstar|ftl64|rayfin|herdr|head-mvp|t67m)\b|corr-\d+", re.IGNORECASE)
+banned = re.compile(r"\b(graphicus|nexwave|omarchy|northstar|ftl64|rayfin|herdr|head-mvp|t67m|g476)\b|corr-\d+", re.IGNORECASE)
 tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
 for f in tracked:
     if f == "eval.sh":
@@ -61,7 +61,7 @@ if [[ -z "$METRICS_LINE" ]]; then
 fi
 
 # 3. Measure real compiled binary cold start (--version) and binary size, enforce all EVAL.md pass bars
-python3 - "$ROOT/target/release/fabric-semantic-router" "$METRICS_LINE" <<'PY'
+python3 - "$ROOT/target/release/open-fabric-ontology" "$METRICS_LINE" <<'PY'
 import json, os, subprocess, sys, time
 
 bin_path, raw = sys.argv[1], sys.argv[2]
@@ -115,6 +115,6 @@ PY
 # 4. Optional live Microsoft Fabric verification (when FABRIC_LIVE_TEST=1)
 if [[ "${FABRIC_LIVE_TEST:-0}" == "1" ]]; then
   echo "== Live Fabric Verification =="
-  "$ROOT/target/release/fabric-semantic-router" discover --refresh ${FABRIC_WORKSPACE:+--workspace "$FABRIC_WORKSPACE"} >/dev/null
-  "$ROOT/target/release/fabric-semantic-router" discover ${FABRIC_WORKSPACE:+--workspace "$FABRIC_WORKSPACE"} | head -n 30
+  "$ROOT/target/release/open-fabric-ontology" discover --refresh ${FABRIC_WORKSPACE:+--workspace "$FABRIC_WORKSPACE"} >/dev/null
+  "$ROOT/target/release/open-fabric-ontology" discover ${FABRIC_WORKSPACE:+--workspace "$FABRIC_WORKSPACE"} | head -n 30
 fi

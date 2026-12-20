@@ -1,6 +1,6 @@
-# Fabric Semantic Router
+# Open Fabric Ontology
 
-A single compiled Rust binary that connects AI agents (Claude, Copilot, ChatGPT, Cursor) **live** across all your Microsoft Fabric and Power BI Semantic Models, with zero local files, zero config, and zero Fabric Ontology item.
+An open, portable OneLake ontology format and single compiled Rust binary (`open-fabric-ontology`) that connects AI agents (Claude, Copilot, ChatGPT, Cursor, Foundry) **live** across all your Microsoft Fabric and Power BI Semantic Models, with zero local files, zero preview toggles, and zero Fabric Ontology item.
 
 Built for **business users and AI analysts** who need fast, deep data insights across many live Semantic Models, not a 50-tool developer workbench.
 
@@ -8,7 +8,7 @@ Built for **business users and AI analysts** who need fast, deep data insights a
 
 Microsoft Fabric Ontology is also TMDL under the hood, yet it forces you to copy Semantic Models into a second preview item that breaks real Power BI features and limits AI agents.
 
-| What matters | Microsoft Fabric Ontology (Preview) | fabric-semantic-router (Rust) |
+| What matters | Microsoft Fabric Ontology (Preview) | open-fabric-ontology (Rust) |
 |---|---|---|
 | **Setup** | Preview tenant toggle, F8+ capacity, generate ontology, manually merge models, refresh on changes | **1 binary + 1 work-account sign-in (0 Azure app registration, 0 local files)** |
 | **Source of truth** | Second TMDL copy that drifts and strips Calc Groups, RLS, Field Parameters, and M transforms | **Queries your live Semantic Models directly on VertiPaq** |
@@ -38,40 +38,40 @@ Publish one shared, portable Virtual Ontology (`schemas/virtual-ontology.v1.sche
 
 ```bash
 # Publish once to shared OneLake (preserves human-certified edits, atomic ADLS Gen2 3-step write):
-./target/release/fabric-semantic-router discover --publish-ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1"
+./target/release/open-fabric-ontology discover --publish-ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1"
 
 # Instant atomic rollback to previous (or named) immutable OneLake snapshot:
-./target/release/fabric-semantic-router rollback "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1"
+./target/release/open-fabric-ontology rollback "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1"
 
 # Every user/agent reads the exact same shared OneLake ontology (or an https:// Git raw URL or local file):
-./target/release/fabric-semantic-router --ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" discover revenue
+./target/release/open-fabric-ontology --ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" discover revenue
 
 # Export stateless Apache Ossie YAML or quantized Vector Spotlight JSON:
-./target/release/fabric-semantic-router --ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" export --format ossie > ontology.ossie.yaml
-./target/release/fabric-semantic-router export --format spotlight --model "Sales" > sales.spotlight.json
+./target/release/open-fabric-ontology --ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" export --format ossie > ontology.ossie.yaml
+./target/release/open-fabric-ontology export --format spotlight --model "Sales" > sales.spotlight.json
 ```
 
 Run as a standard stateless Streamable HTTP MCP server (`POST /mcp`) plus REST JSON sidecar (`/health`, `/v1/discover`, `/v1/peek`, `/v1/query`, `/v1/explain`, `/v1/spotlight`, `/v1/ontology/*`) for external apps, Foundry, Copilot Studio, and agents (optionally forwarding per-user `Authorization: Bearer <token>` OBO tokens with strict per-user RLS cache isolation):
 
 ```bash
-./target/release/fabric-semantic-router --ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" --http 127.0.0.1:8787
+./target/release/open-fabric-ontology --ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" --http 127.0.0.1:8787
 ```
 
 ## Quickstart
 
-Download a prebuilt binary from [GitHub Releases](https://github.com/tenfingerseddy/fabric-semantic-router/releases) (Linux x86_64, macOS Apple Silicon, and Windows `.exe`), or build from source:
+Download a prebuilt binary from [GitHub Releases](https://github.com/tenfingerseddy/open-fabric-ontology/releases) (Linux x86_64, macOS Apple Silicon, and Windows `.exe`), or build from source:
 
 ```bash
-git clone https://github.com/tenfingerseddy/fabric-semantic-router.git
-cd fabric-semantic-router
+git clone https://github.com/tenfingerseddy/open-fabric-ontology.git
+cd open-fabric-ontology
 cargo build --release
 ```
 
 Sign in once with your Microsoft work account (or use an existing `az login` session, or set `FABRIC_CLIENT_ID` + `FABRIC_CLIENT_SECRET` + `FABRIC_TENANT_ID` for a Service Principal):
 
 ```bash
-./target/release/fabric-semantic-router login
-./target/release/fabric-semantic-router discover
+./target/release/open-fabric-ontology login
+./target/release/open-fabric-ontology discover
 ```
 
 ## Connect to Claude, Cursor, or VS Code (MCP)
@@ -79,8 +79,8 @@ Sign in once with your Microsoft work account (or use an existing `az login` ses
 ```json
 {
   "mcpServers": {
-    "fabric-semantic-router": {
-      "command": "/path/to/fabric-semantic-router"
+    "open-fabric-ontology": {
+      "command": "/path/to/open-fabric-ontology"
     }
   }
 }

@@ -35,13 +35,13 @@ pub fn build_router(engine: RouterEngine) -> Router {
 pub async fn serve_http(engine: RouterEngine, bind_addr: &str) -> Result<()> {
     let addr: SocketAddr = bind_addr.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    eprintln!("fabric-semantic-router HTTP sidecar listening on http://{addr}");
+    eprintln!("open-fabric-ontology HTTP sidecar listening on http://{addr}");
     axum::serve(listener, build_router(engine)).await?;
     Ok(())
 }
 
 async fn health() -> Json<Value> {
-    Json(json!({ "ok": true, "service": "fabric-semantic-router", "version": env!("CARGO_PKG_VERSION") }))
+    Json(json!({ "ok": true, "service": "open-fabric-ontology", "version": env!("CARGO_PKG_VERSION") }))
 }
 
 /// Stateless MCP Streamable HTTP endpoint (`POST /mcp`) with per-request OBO `Authorization: Bearer`

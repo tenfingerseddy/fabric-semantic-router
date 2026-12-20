@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/tenfingerseddy/fabric-semantic-router/blob/main/schemas/gaps.v1.schema.json",
-  "title": "Virtual Ontology Gap Queue v1 (Companion Mutable Inbox)",
+  "$id": "https://github.com/tenfingerseddy/open-fabric-ontology/blob/main/schemas/gaps.v1.schema.json",
+  "title": "Open Fabric Ontology Gap Queue v1 (Companion Mutable Inbox)",
   "description": "Mutable companion queue holding open business-clarity gaps and unconfirmed AI drafts until a human confirms, edits, or ignores them.",
   "type": "object",
   "additionalProperties": false,

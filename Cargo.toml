@@ -1,10 +1,10 @@
 [package]
-name = "fabric-semantic-router"
-version = "1.0.0"
+name = "open-fabric-ontology"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
-description = "Blazing-fast single-binary Rust MCP server across live Microsoft Fabric Semantic Models"
-repository = "https://github.com/tenfingerseddy/fabric-semantic-router"
+description = "Open portable OneLake ontology + blazing-fast single-binary Rust MCP server across live Microsoft Fabric Semantic Models"
+repository = "https://github.com/tenfingerseddy/open-fabric-ontology"
 
 [dependencies]
 anyhow = "1"

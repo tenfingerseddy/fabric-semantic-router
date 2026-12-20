@@ -591,7 +591,7 @@ pub fn default_cache_path() -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
     std::path::PathBuf::from(home)
         .join(".cache")
-        .join("fabric-semantic-router")
+        .join("open-fabric-ontology")
         .join("index.db")
 }
 

@@ -1,6 +1,6 @@
-# Fabric Semantic Router - 1-Page Plan
+# Open Fabric Ontology - 1-Page Plan
 
-GitHub: `https://github.com/tenfingerseddy/fabric-semantic-router` | Licence: MIT | Runtime: Compiled Rust Single Binary
+GitHub: `https://github.com/tenfingerseddy/open-fabric-ontology` | Licence: MIT | Runtime: Compiled Rust Single Binary
 
 ## 1. Problem
 
@@ -8,7 +8,7 @@ Business users want AI agents (Claude, Copilot, ChatGPT, Cursor) to pull deep, a
 
 ## 2. One blazing-fast business-user MCP (Compiled Rust)
 
-**`fabric-semantic-router`** is a single compiled Rust binary (zero Python/Node/.NET install) that connects **live** to Microsoft Fabric and Power BI workspaces (zero local files) and exposes **7 sharp, read-only tools** (4 live data tools + 3 open Virtual Ontology tools) plus an optional local `--http` sidecar:
+**`open-fabric-ontology`** is an open, portable OneLake ontology format plus a single compiled Rust binary (zero Python/Node/.NET install) that connects **live** to Microsoft Fabric and Power BI workspaces (zero local files) and exposes **7 sharp, read-only tools** (4 live data tools + 3 open Virtual Ontology tools) plus an optional local `--http` sidecar:
 
 1. **`discover`:** Scans live Fabric workspaces (`INFO.VIEW.*`) once in parallel into a local user-scoped `SQLite FTS5` index (`< 2 ms` search). Auto-links shared keys across models, detects parent chains, flags non-additive ratios from live DAX, and warns when two models define the same KPI differently.
 2. **`peek`:** Checks real column values, date ranges, and nulls (from user-scoped cache or bounded live queries) so AI agents stop guessing filter spellings.
@@ -31,4 +31,4 @@ Business users want AI agents (Claude, Copilot, ChatGPT, Cursor) to pull deep, a
 - **v0.1:** Compiled Rust binary with live Entra/SPN/az auth, 4 MCP tools (`discover`, `peek`, `query`, `explain`), SQLite FTS5 + refresh-keyed HTTP/2 engine, 24-check automated HTTP/2 suite, and live Fabric cold-vs-warm benchmark.
 - **v0.2 to v0.7 (Shipped):** Cross-platform Linux/macOS/Windows binaries, canonical quote/order-insensitive DAX query fusion with partial-failure isolation, live cross-model chains, 13-op type-aware filters (ISO DateTime, Boolean, flexible JSON coercion), parallel YoY variance + leave-one-out explain, cached Hybrid FTS5 + Vector Spotlight (`1.1 ms` across 50 models / 1,500 fields, `-66%` to `-82%` schema pruning, trigram typo healing), open Virtual Ontology v1 (`--draft-ontology`, `--ontology`, `--http`, 3 ontology tools, Ossie + Spotlight export), and `106 / 106` release checks.
 - **v0.8 to v0.9 (Shipped):** Full MCP 2025/2026 spec parity (`readOnlyHint` tool annotations on all 7 tools, stateless Streamable HTTP `POST /mcp` with OBO Bearer RLS isolation, typed `structuredContent`, `refresh_gen` freshness receipts), per-user OBO auto-drafted ontology isolation, automatic stale-cache eviction & revoked model pruning, FTS5 stopword filtering, percent-encoded pagination tokens, symmetric row-key collision handling, bounded enterprise discovery concurrency (`buffer_unordered(8)`), and `122 / 122` release checks.
-- **v1.0 (Shipped):** Shared portable OneLake & HTTPS Virtual Ontology (`--ontology onelake://...`, `--ontology https://...`, `discover --publish-ontology onelake://...`, `POST /v1/ontology/publish`): `https://storage.azure.com/.default` auth, HTTP `ETag` `304 Not Modified` caching, ADLS Gen2 3-step atomic staged writes (`current.json` + immutable `snapshots/<ver>/ontology.json` + `gaps.json` + `events/`), metadata-only guardrails, and `130 / 130` release checks.
+- **v1.0 to v1.1 (Shipped):** Renamed project, crate, CLI, and public repo to **`open-fabric-ontology`**, shipped shared portable OneLake & HTTPS Virtual Ontology (`--ontology onelake://...`, `--ontology https://...`, `discover --publish-ontology onelake://...`, `rollback`, `POST /v1/ontology/publish`, `POST /v1/ontology/rollback`) with `https://storage.azure.com/.default` auth, HTTP `ETag` `304` caching, ADLS Gen2 3-step atomic writes, bounded `429`/timeout retries, metadata-only guardrails, and `135 / 135` release checks.

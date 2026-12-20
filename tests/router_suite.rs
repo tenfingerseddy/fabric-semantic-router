@@ -12,7 +12,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use fabric_semantic_router::{
+use open_fabric_ontology::{
     auth::AuthProvider,
     cache::LocalCache,
     dax::{
@@ -474,7 +474,7 @@ async fn full_24_check_suite_and_speed_bars() {
     let init = handle_rpc(&eng_a, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}))
         .await
         .unwrap();
-    assert_eq!(init["result"]["serverInfo"]["name"], "fabric-semantic-router", "check 22: MCP init");
+    assert_eq!(init["result"]["serverInfo"]["name"], "open-fabric-ontology", "check 22: MCP init");
 
     let listed = handle_rpc(&eng_a, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
         .await
@@ -729,7 +729,7 @@ async fn full_24_check_suite_and_speed_bars() {
     // Check 37: --ontology overlay loader indexes synonyms into FTS5 (< 2 ms), boosts certified models,
     // and enforces non_additive safety overrides on both raw DAX and explain
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let ont_dir = std::path::PathBuf::from(home).join(".cache/fabric-semantic-router-tests");
+    let ont_dir = std::path::PathBuf::from(home).join(".cache/open-fabric-ontology-tests");
     std::fs::create_dir_all(&ont_dir).unwrap();
     let ont_file = ont_dir.join("overlay.v1.json");
     let mut overlay = cert_ont.clone();
@@ -1986,11 +1986,11 @@ async fn full_24_check_suite_and_speed_bars() {
         "check 86: typo 'regin-a' auto-healed to 'Region-A' via user-scoped dim_cache vector match"
     );
 
-    // Check 87: export_spotlight outputs valid g476.vector-spotlight.v1 JSON (dims=256, zero raw rows)
+    // Check 87: export_spotlight outputs valid open-fabric-ontology.spotlight.v1 JSON (dims=256, zero raw rows)
     let spot_val = eng_ov.export_spotlight("Finance_SM").await.unwrap();
-    let spot_idx: fabric_semantic_router::vector::SpotlightIndex = serde_json::from_value(spot_val.clone()).unwrap();
+    let spot_idx: open_fabric_ontology::vector::SpotlightIndex = serde_json::from_value(spot_val.clone()).unwrap();
     validate_spotlight_index(&spot_idx).unwrap();
-    assert_eq!(spot_idx.schema, SPOTLIGHT_SCHEMA_TAG, "check 87: exact g476.vector-spotlight.v1 schema tag");
+    assert_eq!(spot_idx.schema, SPOTLIGHT_SCHEMA_TAG, "check 87: exact open-fabric-ontology.spotlight.v1 schema tag");
     assert_eq!(spot_idx.encoder, SPOTLIGHT_ENCODER, "check 87: exact fnv1a-word2-tri1-int8 encoder");
     assert_eq!(spot_idx.dims, SPOTLIGHT_DIMS, "check 87: 256 dims");
     assert!(spot_idx.values.is_empty(), "check 87: zero raw data rows exported");
@@ -2458,7 +2458,7 @@ async fn full_24_check_suite_and_speed_bars() {
         "check 104: 0 wasted HTTP calls on cross_model_filter typo"
     );
 
-    // Check 105: HTTP sidecar POST /v1/spotlight returns schema-valid g476.vector-spotlight.v1 JSON
+    // Check 105: HTTP sidecar POST /v1/spotlight returns schema-valid open-fabric-ontology.spotlight.v1 JSON
     let http_spot: Value = http
         .post(format!("{sidecar_base}/v1/spotlight"))
         .header("Authorization", "Bearer tok-user-a")
@@ -2469,7 +2469,7 @@ async fn full_24_check_suite_and_speed_bars() {
         .json()
         .await
         .unwrap();
-    let http_spot_idx: fabric_semantic_router::vector::SpotlightIndex =
+    let http_spot_idx: open_fabric_ontology::vector::SpotlightIndex =
         serde_json::from_value(http_spot).unwrap();
     validate_spotlight_index(&http_spot_idx).unwrap();
     assert_eq!(http_spot_idx.dims, SPOTLIGHT_DIMS, "check 105: HTTP /v1/spotlight returns valid 256-dim index");

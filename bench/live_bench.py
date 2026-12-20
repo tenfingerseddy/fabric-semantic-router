@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generic live Microsoft Fabric speed & fidelity benchmark for fabric-semantic-router.
+"""Generic live Microsoft Fabric speed & fidelity benchmark for open-fabric-ontology.
 
 Run against ANY live Fabric workspace to measure:
 1. Cold vs warm cross-workspace discovery (SQLite FTS5 vs serial REST)
@@ -79,9 +79,9 @@ def direct_dax(ws_id, model_id, dax, pbi_tok):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Live Fabric speed & fidelity benchmark for fabric-semantic-router")
+    ap = argparse.ArgumentParser(description="Live Fabric speed & fidelity benchmark for open-fabric-ontology")
     ap.add_argument("--workspace", required=True, help="Live Fabric workspace name")
-    ap.add_argument("--bin", default="./target/release/fabric-semantic-router", help="Path to fabric-semantic-router binary")
+    ap.add_argument("--bin", default="./target/release/open-fabric-ontology", help="Path to open-fabric-ontology binary")
     ap.add_argument("--json-out", help="Optional path to save JSON benchmark results")
     args = ap.parse_args()
 
@@ -106,7 +106,7 @@ def main():
         sys.exit(f"No Semantic Models found in '{args.workspace}'.")
 
     # Start from a clean local cache for honest cold timing
-    cache_db = Path.home() / ".cache/fabric-semantic-router/index.db"
+    cache_db = Path.home() / ".cache/open-fabric-ontology/index.db"
     if cache_db.exists():
         cache_db.unlink()
 

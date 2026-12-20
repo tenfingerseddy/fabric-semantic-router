@@ -2254,7 +2254,7 @@ impl RouterEngine {
             &base_url,
             &ont,
             Some(&gaps),
-            "fabric-semantic-router",
+            "open-fabric-ontology",
         )
         .await?;
 
@@ -2294,7 +2294,7 @@ impl RouterEngine {
             self.fabric.auth(),
             &base_url,
             to_version,
-            "fabric-semantic-router",
+            "open-fabric-ontology",
         )
         .await?;
         self.cache.index_ontology_scoped("shared", &restored)?;
@@ -2343,7 +2343,7 @@ impl RouterEngine {
         Ok(res)
     }
 
-    /// Export a byte-for-byte compatible `g476.vector-spotlight.v1` JSON index for a live model.
+    /// Export a compact `open-fabric-ontology.spotlight.v1` JSON index for a live model.
     pub async fn export_spotlight(&self, model_name: &str) -> Result<Value> {
         let schema = self.resolve_model(model_name).await?;
         let ont = self.cached_ontology().await;

@@ -15,16 +15,16 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            asset: fabric-semantic-router-linux-x86_64
-            bin: fabric-semantic-router
+            asset: open-fabric-ontology-linux-x86_64
+            bin: open-fabric-ontology
           - os: macos-latest
             target: aarch64-apple-darwin
-            asset: fabric-semantic-router-macos-aarch64
-            bin: fabric-semantic-router
+            asset: open-fabric-ontology-macos-aarch64
+            bin: open-fabric-ontology
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            asset: fabric-semantic-router-windows-x86_64.exe
-            bin: fabric-semantic-router.exe
+            asset: open-fabric-ontology-windows-x86_64.exe
+            bin: open-fabric-ontology.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

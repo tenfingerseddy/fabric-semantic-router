@@ -758,7 +758,7 @@ pub fn draft_from_models(
 pub fn export_ossie_yaml(ont: &VirtualOntology) -> String {
     let mut y = String::new();
     y.push_str("version: \"1.0\"\n");
-    y.push_str("source: \"fabric-semantic-router\"\n");
+    y.push_str("source: \"open-fabric-ontology\"\n");
     y.push_str(&format!("generated_at: \"{}\"\n", ont.generated_at));
     y.push_str("semantic_models:\n");
     for m in &ont.models {
