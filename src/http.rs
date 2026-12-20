@@ -2,10 +2,12 @@
 
 use crate::dax::FilterSpec;
 use crate::engine::{RouterEngine, SingleQuerySpec};
+use crate::mcp::{handle_rpc, LATEST_PROTOCOL_VERSION};
 use anyhow::Result;
 use axum::{
     extract::State,
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -15,6 +17,7 @@ use std::net::SocketAddr;
 pub fn build_router(engine: RouterEngine) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/mcp", post(http_mcp).delete(http_mcp_delete))
         .route("/v1/discover", post(http_discover))
         .route("/v1/peek", post(http_peek))
         .route("/v1/query", post(http_query))
@@ -37,6 +40,59 @@ pub async fn serve_http(engine: RouterEngine, bind_addr: &str) -> Result<()> {
 
 async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "service": "fabric-semantic-router", "version": env!("CARGO_PKG_VERSION") }))
+}
+
+/// Stateless MCP Streamable HTTP endpoint (`POST /mcp`) with per-request OBO `Authorization: Bearer`
+/// RLS isolation, `MCP-Protocol-Version` header echo, and `202 Accepted` on notifications.
+async fn http_mcp(
+    State(eng): State<RouterEngine>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let eng = scoped_engine(&eng, &headers);
+    let proto = headers
+        .get("mcp-protocol-version")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(LATEST_PROTOCOL_VERSION)
+        .to_string();
+    let proto_hdr = HeaderName::from_static("mcp-protocol-version");
+    let proto_val = HeaderValue::from_str(&proto)
+        .unwrap_or_else(|_| HeaderValue::from_static(LATEST_PROTOCOL_VERSION));
+
+    let req: Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            let mut resp = (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                })),
+            )
+                .into_response();
+            resp.headers_mut().insert(proto_hdr, proto_val);
+            return resp;
+        }
+    };
+
+    match handle_rpc(&eng, &req).await {
+        Some(rpc_resp) => {
+            let mut resp = (StatusCode::OK, Json(rpc_resp)).into_response();
+            resp.headers_mut().insert(proto_hdr, proto_val);
+            resp
+        }
+        None => {
+            let mut resp = StatusCode::ACCEPTED.into_response();
+            resp.headers_mut().insert(proto_hdr, proto_val);
+            resp
+        }
+    }
+}
+
+async fn http_mcp_delete() -> StatusCode {
+    StatusCode::NO_CONTENT
 }
 
 fn err_resp(e: anyhow::Error) -> (StatusCode, Json<Value>) {

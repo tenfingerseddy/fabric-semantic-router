@@ -7,11 +7,36 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+pub const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+
+fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    if let Some(req) = requested {
+        for &v in SUPPORTED_PROTOCOL_VERSIONS {
+            if v == req {
+                return v;
+            }
+        }
+    }
+    LATEST_PROTOCOL_VERSION
+}
+
+fn readonly_annotations(title: &str, open_world: bool) -> Value {
+    json!({
+        "title": title,
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": open_world
+    })
+}
+
 pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "discover",
             "description": "Search live Fabric workspaces/models (<2 ms FTS5), tables+columns, measures (with additive flags), shared keys, and KPI conflicts.",
+            "annotations": readonly_annotations("Discover Live Semantic Models", true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -25,6 +50,7 @@ pub fn tool_definitions() -> Value {
         {
             "name": "peek",
             "description": "Inspect real distinct values of a column (with server-side search pushdown on large columns).",
+            "annotations": readonly_annotations("Peek Column Values", true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -40,6 +66,7 @@ pub fn tool_definitions() -> Value {
         {
             "name": "query",
             "description": "Run 1 or up to 12 parallel read-only queries (structured measures/group_by/filters/cross_model_filter OR raw EVALUATE DAX) with same-grain fusion, RLS, and ratio guards.",
+            "annotations": readonly_annotations("Query Live Semantic Models", true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -60,6 +87,7 @@ pub fn tool_definitions() -> Value {
         {
             "name": "explain",
             "description": "Single-shot parallel top-drivers, YoY variance (compare_filters), non-additive refusal, and leave-one-out blank diagnosis.",
+            "annotations": readonly_annotations("Explain Metric Drivers & Variance", true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -76,6 +104,7 @@ pub fn tool_definitions() -> Value {
         {
             "name": "ontology_search",
             "description": "Search Virtual Ontology models, concepts, metrics, links, and synonyms (<2 ms FTS5).",
+            "annotations": readonly_annotations("Search Virtual Ontology", false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -88,6 +117,7 @@ pub fn tool_definitions() -> Value {
         {
             "name": "ontology_resolve",
             "description": "Resolve a business term or synonym to its certified Virtual Ontology metric or concept.",
+            "annotations": readonly_annotations("Resolve Business Term", false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -100,6 +130,7 @@ pub fn tool_definitions() -> Value {
         {
             "name": "ontology_lineage",
             "description": "Inspect provenance, model bindings, safety, and links for an ontology metric or concept.",
+            "annotations": readonly_annotations("Inspect Metric Lineage", false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -121,18 +152,21 @@ pub async fn handle_rpc(engine: &RouterEngine, req: &Value) -> Option<Value> {
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
     let resp = match method {
-        "initialize" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "fabric-semantic-router",
-                    "version": env!("CARGO_PKG_VERSION")
+        "initialize" => {
+            let negotiated = negotiate_protocol_version(params["protocolVersion"].as_str());
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": negotiated,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "fabric-semantic-router",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
                 }
-            }
-        }),
+            })
+        }
         "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
         "tools/list" => json!({
             "jsonrpc": "2.0",
@@ -150,7 +184,8 @@ pub async fn handle_rpc(engine: &RouterEngine, req: &Value) -> Option<Value> {
                         "content": [{
                             "type": "text",
                             "text": serde_json::to_string(&payload).unwrap_or_default()
-                        }]
+                        }],
+                        "structuredContent": payload
                     }
                 }),
                 Err(e) => json!({

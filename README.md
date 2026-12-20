@@ -43,7 +43,7 @@ Auto-draft a schema-valid Virtual Ontology (`schemas/virtual-ontology.v1.schema.
 ./target/release/fabric-semantic-router export --format spotlight --model "Sales" > sales.spotlight.json
 ```
 
-Run as a local HTTP JSON sidecar (`/health`, `/v1/discover`, `/v1/peek`, `/v1/query`, `/v1/explain`, `/v1/spotlight`, `/v1/ontology/*`) for external apps and agents (optionally forwarding per-user `Authorization: Bearer <token>` OBO tokens with strict per-user RLS cache isolation):
+Run as a standard stateless Streamable HTTP MCP server (`POST /mcp`) plus REST JSON sidecar (`/health`, `/v1/discover`, `/v1/peek`, `/v1/query`, `/v1/explain`, `/v1/spotlight`, `/v1/ontology/*`) for external apps, Foundry, Copilot Studio, and agents (optionally forwarding per-user `Authorization: Bearer <token>` OBO tokens with strict per-user RLS cache isolation):
 
 ```bash
 ./target/release/fabric-semantic-router --ontology ./ontology-out/ontology.v1.json --http 127.0.0.1:8787
@@ -83,7 +83,7 @@ Pass `["--workspace", "Finance Prod"]` in `args` to scope to one workspace.
 ## Run the Automated Verification Suite
 
 ```bash
-# Offline 106-check HTTP/2 mock suite + cold-boot & cache speed bars:
+# Offline 112-check HTTP/2 mock suite + cold-boot & cache speed bars:
 ./eval.sh
 
 # Live Microsoft Fabric speed & fidelity benchmark on your own workspace:

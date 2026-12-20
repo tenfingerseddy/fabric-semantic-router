@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.8.0 (2026-12-20)
+
+- Added MCP 2025/2026 tool `annotations` (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, and accurate `openWorldHint`) on all 7 tools so Claude Desktop, Cursor, and VS Code Copilot can auto-approve read-only lookups without prompt fatigue.
+- Added stateless Streamable HTTP MCP transport (`POST /mcp` + `DELETE /mcp`) on the `--http` sidecar with `MCP-Protocol-Version` header echo, `202 Accepted` on notifications, and per-request OBO `Authorization: Bearer` RLS cache isolation for Microsoft Foundry, Copilot Studio, and remote HTTP MCP hosts.
+- Added MCP `initialize` protocol version negotiation (`2025-06-18`, `2025-03-26`, `2024-11-05`) and typed `structuredContent` outputs alongside compact single-line `content[0].text` in `tools/call` (100% backward compatible).
+- Surfaced model `refresh_gen` data-freshness receipts on both live and cached `query` responses so AI agents can cite data freshness without an extra call.
+- Expanded automated release verification suite to `112 / 112` checks (`0` clippy warnings).
+
 ## v0.7.0 (2026-12-20)
 
 - Upgraded same-grain DAX query fusion in `query_batch` to canonicalize quotes, casing, `group_by` order, and `filters` order so semantically identical batch queries fuse into 1 HTTP call, and added partial-failure isolation so one typo slot falls back cleanly without poisoning valid sibling queries.

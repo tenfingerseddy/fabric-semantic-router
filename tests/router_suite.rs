@@ -2475,6 +2475,175 @@ async fn full_24_check_suite_and_speed_bars() {
         .unwrap();
     assert!(http_ont_obo.status().is_success(), "check 106: HTTP /v1/ontology/search with OBO Bearer returns 200");
 
+    // Check 107: MCP tools/list exposes readOnlyHint/destructiveHint/idempotentHint annotations on all 7 tools
+    let listed_tools = handle_rpc(
+        &eng_a,
+        &json!({ "jsonrpc": "2.0", "id": 107, "method": "tools/list" }),
+    )
+    .await
+    .unwrap();
+    let tools_arr = listed_tools["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools_arr.len(), 7, "check 107: all 7 tools listed");
+    for tool in tools_arr {
+        let tname = tool["name"].as_str().unwrap_or("");
+        assert_eq!(tool["annotations"]["readOnlyHint"], true, "check 107: {tname} sets readOnlyHint=true");
+        assert_eq!(tool["annotations"]["destructiveHint"], false, "check 107: {tname} sets destructiveHint=false");
+        assert_eq!(tool["annotations"]["idempotentHint"], true, "check 107: {tname} sets idempotentHint=true");
+        let expected_open = !tname.starts_with("ontology_");
+        assert_eq!(
+            tool["annotations"]["openWorldHint"], expected_open,
+            "check 107: {tname} sets openWorldHint={expected_open}"
+        );
+    }
+
+    // Check 108: MCP initialize negotiates supported protocolVersion (2025-06-18, 2025-03-26, 2024-11-05)
+    let init_2025 = handle_rpc(
+        &eng_a,
+        &json!({ "jsonrpc": "2.0", "id": 108, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(init_2025["result"]["protocolVersion"], "2025-06-18", "check 108: echoes 2025-06-18");
+    let init_2024 = handle_rpc(
+        &eng_a,
+        &json!({ "jsonrpc": "2.0", "id": 1082, "method": "initialize", "params": { "protocolVersion": "2024-11-05" } }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(init_2024["result"]["protocolVersion"], "2024-11-05", "check 108: echoes 2024-11-05");
+    let init_default = handle_rpc(
+        &eng_a,
+        &json!({ "jsonrpc": "2.0", "id": 1083, "method": "initialize", "params": { "protocolVersion": "2099-01-01" } }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(init_default["result"]["protocolVersion"], "2025-06-18", "check 108: defaults to latest 2025-06-18");
+
+    // Check 109: MCP tools/call returns typed structuredContent matching compact content[0].text identically
+    let sc_rpc = handle_rpc(
+        &eng_a,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 109,
+            "method": "tools/call",
+            "params": { "name": "discover", "arguments": { "query": "cost" } }
+        }),
+    )
+    .await
+    .unwrap();
+    let sc_text_parsed: Value =
+        serde_json::from_str(sc_rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        sc_rpc["result"]["structuredContent"], sc_text_parsed,
+        "check 109: structuredContent matches parsed content[0].text identically"
+    );
+
+    // Check 110: Stateless Streamable HTTP MCP (POST /mcp + DELETE /mcp) handles initialize, 202 notifications,
+    // MCP-Protocol-Version header, tools/list, and tools/call end-to-end
+    let mcp_init_http = http
+        .post(format!("{sidecar_base}/mcp"))
+        .header("MCP-Protocol-Version", "2025-06-18")
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_init_http.status(), 200, "check 110: POST /mcp initialize returns 200");
+    assert_eq!(
+        mcp_init_http.headers().get("mcp-protocol-version").and_then(|v| v.to_str().ok()),
+        Some("2025-06-18"),
+        "check 110: POST /mcp echoes MCP-Protocol-Version header"
+    );
+    let mcp_init_body: Value = mcp_init_http.json().await.unwrap();
+    assert_eq!(mcp_init_body["result"]["protocolVersion"], "2025-06-18", "check 110: initialize payload ok");
+
+    let mcp_notif_http = http
+        .post(format!("{sidecar_base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_notif_http.status(), 202, "check 110: POST /mcp notification returns 202 Accepted");
+
+    let mcp_del_http = http
+        .delete(format!("{sidecar_base}/mcp"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_del_http.status(), 204, "check 110: DELETE /mcp returns 204 No Content");
+
+    // Check 111: Streamable HTTP POST /mcp enforces per-request OBO Authorization: Bearer RLS isolation (0 leaks!)
+    let mcp_q_a: Value = http
+        .post(format!("{sidecar_base}/mcp"))
+        .header("Authorization", "Bearer tok-user-a")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1111,
+            "method": "tools/call",
+            "params": {
+                "name": "query",
+                "arguments": { "model": "Finance_SM", "measures": ["Total Annual Cost"] }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mcp_q_b: Value = http
+        .post(format!("{sidecar_base}/mcp"))
+        .header("Authorization", "Bearer tok-user-b")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1112,
+            "method": "tools/call",
+            "params": {
+                "name": "query",
+                "arguments": { "model": "Finance_SM", "measures": ["Total Annual Cost"] }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_q_a["result"]["structuredContent"]["ok"], true, "check 111: /mcp OBO user A ok");
+    assert_eq!(mcp_q_b["result"]["structuredContent"]["ok"], true, "check 111: /mcp OBO user B ok");
+    assert_ne!(
+        mcp_q_a["result"]["structuredContent"]["rows"],
+        mcp_q_b["result"]["structuredContent"]["rows"],
+        "check 111: Streamable HTTP POST /mcp strictly isolates RLS rows across OBO callers"
+    );
+
+    // Check 112: Data-freshness receipt (refresh_gen) surfaced on both live and cached query responses
+    let fresh_live = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Sales_SM".into(),
+            measures: vec!["Net Revenue".into()],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    let fresh_cached = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Sales_SM".into(),
+            measures: vec!["Net Revenue".into()],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(fresh_live["ok"], true, "check 112: live query ok");
+    assert_eq!(fresh_cached["cached"], true, "check 112: second query cached");
+    assert!(
+        !fresh_live["refresh_gen"].as_str().unwrap_or("").is_empty(),
+        "check 112: live query includes non-empty refresh_gen freshness receipt"
+    );
+    assert_eq!(
+        fresh_cached["refresh_gen"], fresh_live["refresh_gen"],
+        "check 112: cached query preserves exact refresh_gen freshness receipt"
+    );
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -2483,8 +2652,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 106,
-            "suite_total": 106,
+            "suite_passed": 112,
+            "suite_total": 112,
             "vector_spotlight_ms": warm_vec_ms,
             "scale_1500_field_ms": scale_1500_ms,
             "discover_p50_ms": discover_ms,
