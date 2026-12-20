@@ -5,7 +5,10 @@
 //! and JSON-RPC 2.0 MCP protocol across all 4 tools.
 
 use axum::{
-    extract::{Path, State},
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
@@ -23,6 +26,9 @@ use fabric_semantic_router::{
     },
     http::build_router,
     mcp::handle_rpc,
+    onelake::{
+        assert_metadata_only, put_onelake_adls_json, OntologyPointer, OntologySource,
+    },
     ontology::{
         classify_dual_axis_additivity, draft_from_models, export_ossie_yaml, verify_link_overlap,
         VirtualOntology,
@@ -2904,6 +2910,310 @@ async fn full_24_check_suite_and_speed_bars() {
         "check 122: special-char continuationToken 'tok+2/a=' paginated cleanly across 2 pages"
     );
 
+    // Check 123: OntologySource::parse supports onelake:// (percent-encoding spaces), https://, and local paths
+    assert_eq!(
+        OntologySource::parse("onelake://My Workspace/CorpLake.Lakehouse/Files/ontology/v1").unwrap(),
+        OntologySource::OneLakeBase {
+            base_url: "https://onelake.dfs.fabric.microsoft.com/My%20Workspace/CorpLake.Lakehouse/Files/ontology/v1".into()
+        },
+        "check 123: onelake:// base URI translated with percent-encoded path segments"
+    );
+    assert_eq!(
+        OntologySource::parse("onelake://WS/LH.Lakehouse/Files/ontology/ontology.v1.json").unwrap(),
+        OntologySource::OneLakeFile {
+            url: "https://onelake.dfs.fabric.microsoft.com/WS/LH.Lakehouse/Files/ontology/ontology.v1.json".into()
+        },
+        "check 123: onelake:// single JSON file recognized"
+    );
+    assert_eq!(
+        OntologySource::parse("https://raw.githubusercontent.com/org/repo/main/ontology.v1.json").unwrap(),
+        OntologySource::HttpJson {
+            url: "https://raw.githubusercontent.com/org/repo/main/ontology.v1.json".into()
+        },
+        "check 123: generic HTTPS JSON URL recognized"
+    );
+
+    // Check 124: assert_metadata_only blocks forbidden raw data fields (rawDax, rows, cells, sampleValues, distinctValues)
+    assert!(
+        assert_metadata_only(&json!({ "models": [{ "name": "Sales", "rows": [1, 2] }] })).is_err(),
+        "check 124: metadata-only guardrail blocks nested 'rows'"
+    );
+    assert!(
+        assert_metadata_only(&json!({ "metrics": [{ "rawDax": "SUM(A[B])" }] })).is_err(),
+        "check 124: metadata-only guardrail blocks 'rawDax'"
+    );
+    assert!(
+        assert_metadata_only(&json!({ "schemaVersion": "1.0", "models": [] })).is_ok(),
+        "check 124: clean metadata-only ontology passes"
+    );
+
+    // Checks 125-130: Mock OneLake ADLS Gen2 3-step atomic store (PUT ?resource=file -> PATCH append/flush ->
+    // PUT x-ms-rename-source + If-Match/If-None-Match + ETag 304 caching + multi-user shared reads + 412 cleanup)
+    #[derive(Default)]
+    struct MockAdls {
+        files: std::sync::Mutex<std::collections::HashMap<String, (Vec<u8>, String)>>,
+        etag_seq: AtomicUsize,
+        snapshot_gets: AtomicUsize,
+        not_modified_hits: AtomicUsize,
+        tmp_deletes: AtomicUsize,
+    }
+    let adls = Arc::new(MockAdls::default());
+    let adls_srv = adls.clone();
+    let adls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let adls_addr = adls_listener.local_addr().unwrap();
+    let adls_base = format!("http://{adls_addr}/WS/LH.Lakehouse/Files/ontology/v1");
+    let adls_app = Router::new()
+        .route(
+            "/*path",
+            get({
+                let st = adls_srv.clone();
+                move |Path(p): Path<String>, headers: HeaderMap| {
+                    let st = st.clone();
+                    async move {
+                        let key = format!("/{p}");
+                        if key.contains("/snapshots/") && key.ends_with("/ontology.json") {
+                            st.snapshot_gets.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let map = st.files.lock().unwrap();
+                        let Some((bytes, etag)) = map.get(&key) else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
+                            st.not_modified_hits.fetch_add(1, Ordering::SeqCst);
+                            return (StatusCode::NOT_MODIFIED, [("etag", etag.clone())]).into_response();
+                        }
+                        (
+                            StatusCode::OK,
+                            [("content-type", "application/json".to_string()), ("etag", etag.clone())],
+                            bytes.clone(),
+                        )
+                            .into_response()
+                    }
+                }
+            })
+            .put({
+                let st = adls_srv.clone();
+                move |Path(p): Path<String>,
+                      Query(q): Query<std::collections::HashMap<String, String>>,
+                      headers: HeaderMap| {
+                    let st = st.clone();
+                    async move {
+                        let key = format!("/{p}");
+                        let mut map = st.files.lock().unwrap();
+                        if let Some(src) = headers.get("x-ms-rename-source").and_then(|v| v.to_str().ok()) {
+                            if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some("*")
+                                && map.contains_key(&key)
+                            {
+                                return StatusCode::PRECONDITION_FAILED.into_response();
+                            }
+                            if let Some(expected) = headers.get("if-match").and_then(|v| v.to_str().ok()) {
+                                match map.get(&key) {
+                                    Some((_, cur_etag)) if cur_etag == expected => {}
+                                    _ => return StatusCode::PRECONDITION_FAILED.into_response(),
+                                }
+                            }
+                            let Some((bytes, _)) = map.remove(src) else {
+                                return StatusCode::NOT_FOUND.into_response();
+                            };
+                            let seq = st.etag_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                            let new_etag = format!("\"etag-{seq}\"");
+                            map.insert(key, (bytes, new_etag.clone()));
+                            return (StatusCode::CREATED, [("etag", new_etag)]).into_response();
+                        }
+                        if q.get("resource").map(String::as_str) == Some("file") {
+                            let seq = st.etag_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                            let new_etag = format!("\"etag-{seq}\"");
+                            map.insert(key, (Vec::new(), new_etag.clone()));
+                            return (StatusCode::CREATED, [("etag", new_etag)]).into_response();
+                        }
+                        StatusCode::BAD_REQUEST.into_response()
+                    }
+                }
+            })
+            .patch({
+                let st = adls_srv.clone();
+                move |Path(p): Path<String>,
+                      Query(q): Query<std::collections::HashMap<String, String>>,
+                      body: Bytes| {
+                    let st = st.clone();
+                    async move {
+                        let key = format!("/{p}");
+                        let mut map = st.files.lock().unwrap();
+                        let Some((buf, etag)) = map.get_mut(&key) else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        match q.get("action").map(String::as_str) {
+                            Some("append") => {
+                                buf.extend_from_slice(&body);
+                                StatusCode::ACCEPTED.into_response()
+                            }
+                            Some("flush") => {
+                                (StatusCode::OK, [("etag", etag.clone())]).into_response()
+                            }
+                            _ => StatusCode::BAD_REQUEST.into_response(),
+                        }
+                    }
+                }
+            })
+            .delete({
+                let st = adls_srv.clone();
+                move |Path(p): Path<String>| {
+                    let st = st.clone();
+                    async move {
+                        let key = format!("/{p}");
+                        if key.contains(".tmp-") {
+                            st.tmp_deletes.fetch_add(1, Ordering::SeqCst);
+                        }
+                        st.files.lock().unwrap().remove(&key);
+                        StatusCode::OK.into_response()
+                    }
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(adls_listener, adls_app).await.unwrap();
+    });
+
+    // Check 125: User A drafts & atomically publishes shared v1 ontology to OneLake ADLS Gen2 (3-step + rename)
+    let pub_receipt = eng_a.publish_ontology(&adls_base, false).await.unwrap();
+    assert_eq!(pub_receipt["ok"], true, "check 125: OneLake publish succeeded");
+    assert!(pub_receipt["previous_version"].is_null(), "check 125: initial publish has null previous_version");
+    assert!(
+        pub_receipt["etag"].as_str().unwrap_or("").contains("etag-"),
+        "check 125: publish returned ETag"
+    );
+    let stored_keys: Vec<String> = adls.files.lock().unwrap().keys().cloned().collect();
+    assert!(
+        stored_keys.iter().any(|k| k.ends_with("/current.json"))
+            && stored_keys.iter().any(|k| k.ends_with("/ontology.json"))
+            && stored_keys.iter().any(|k| k.ends_with("/gaps.json"))
+            && stored_keys.iter().any(|k| k.contains("/events/evt-")),
+        "check 125: OneLake store contains current.json + immutable snapshot + gaps + audit event (got: {stored_keys:?})"
+    );
+    assert!(
+        !stored_keys.iter().any(|k| k.contains(".tmp-")),
+        "check 125: zero leftover .tmp-* files after atomic rename"
+    );
+
+    // Check 126: Independent User B reads User A's shared OneLake ontology cleanly via OntologySource::OneLakeBase
+    let eng_shared_b = RouterEngine::new(
+        FabricClient::with_bases(
+            http.clone(),
+            AuthProvider::with_static_token(http.clone(), "tok-user-b", "bob@contoso.com"),
+            &format!("{base}/v1"),
+            &format!("{base}/v1.0/myorg"),
+        ),
+        Arc::new(LocalCache::open_memory().unwrap()),
+        None,
+    )
+    .with_ontology_source(Some(OntologySource::parse(&adls_base).unwrap()));
+    let b_disc = eng_shared_b.discover(Some("cost"), None, false).await.unwrap();
+    assert_eq!(b_disc["ontology_loaded"], true, "check 126: User B loaded shared OneLake ontology");
+    let b_ont_search = eng_shared_b.ontology_search("Total Annual Cost", Some("metric"), 5).await.unwrap();
+    assert!(
+        b_ont_search["count"].as_u64().unwrap_or(0) >= 1,
+        "check 126: User B searches shared OneLake ontology via local FTS5"
+    );
+
+    // Check 127: ETag 304 Not Modified avoids re-downloading snapshot on refresh when current.json is unchanged
+    let snaps_before_304 = adls.snapshot_gets.load(Ordering::SeqCst);
+    let _ = eng_shared_b.current_ontology(true).await.unwrap();
+    assert_eq!(
+        adls.snapshot_gets.load(Ordering::SeqCst),
+        snaps_before_304,
+        "check 127: 304 Not Modified skipped redundant snapshot download"
+    );
+    assert!(
+        adls.not_modified_hits.load(Ordering::SeqCst) >= 1,
+        "check 127: server returned HTTP 304 Not Modified on matching If-None-Match ETag"
+    );
+
+    // Check 128: Re-publish preserves human-certified steward edits already stored in OneLake & chains previous_version
+    let v1_ver = pub_receipt["version"].as_str().unwrap().to_string();
+    {
+        let mut map = adls.files.lock().unwrap();
+        let snap_key = format!("/WS/LH.Lakehouse/Files/ontology/v1/snapshots/{v1_ver}/ontology.json");
+        let (raw_bytes, etag) = map.get(&snap_key).unwrap().clone();
+        let mut snap_v: VirtualOntology = serde_json::from_slice(&raw_bytes).unwrap();
+        let cost_m = snap_v
+            .metrics
+            .iter_mut()
+            .find(|m| m.name == "Total Annual Cost")
+            .unwrap();
+        cost_m.state = "certified".into();
+        cost_m.synonyms.push("board_approved_opex".into());
+        map.insert(snap_key, (serde_json::to_vec(&snap_v).unwrap(), etag));
+    }
+    let pub_v2 = eng_a.publish_ontology(&adls_base, false).await.unwrap();
+    assert_eq!(
+        pub_v2["previous_version"],
+        json!(v1_ver),
+        "check 128: v2 publish chains previous_version to v1"
+    );
+    let b_reloaded = eng_shared_b.current_ontology(true).await.unwrap();
+    let preserved_syn = b_reloaded
+        .metrics
+        .iter()
+        .find(|m| m.name == "Total Annual Cost")
+        .map(|m| m.state == "certified" && m.synonyms.contains(&"board_approved_opex".to_string()))
+        .unwrap_or(false);
+    assert!(
+        preserved_syn,
+        "check 128: re-publish preserved certified steward synonym 'board_approved_opex' in OneLake"
+    );
+
+    // Check 129: Optimistic concurrency (HTTP 412 on stale ETag) aborts safely and cleans up .tmp-* file
+    let ptr_url = format!("{adls_base}/current.json");
+    let stale_ptr = OntologyPointer {
+        schema_version: "1.0".into(),
+        current_version: "stale-race".into(),
+        previous_version: None,
+        updated_at: "2026-12-21T00:00:00Z".into(),
+        promotion_source: Some("race_test".into()),
+    };
+    let race_err = put_onelake_adls_json(
+        &http,
+        &ptr_url,
+        "tok-user-a",
+        &serde_json::to_value(&stale_ptr).unwrap(),
+        Some(Some("\"wrong-stale-etag\"")),
+        "current.json",
+    )
+    .await;
+    assert!(race_err.is_err(), "check 129: stale ETag rejected with HTTP 412");
+    assert!(
+        adls.tmp_deletes.load(Ordering::SeqCst) >= 1,
+        "check 129: failed atomic rename cleaned up staged .tmp-* file"
+    );
+
+    // Check 130: Generic HTTPS single JSON overlay + HTTP sidecar POST /v1/ontology/publish both work end-to-end
+    let v2_ver = pub_v2["version"].as_str().unwrap();
+    let single_json_url = format!("{adls_base}/snapshots/{v2_ver}/ontology.json");
+    let eng_http_json = RouterEngine::new(
+        FabricClient::with_bases(
+            http.clone(),
+            AuthProvider::with_static_token(http.clone(), "tok-user-b", "bob@contoso.com"),
+            &format!("{base}/v1"),
+            &format!("{base}/v1.0/myorg"),
+        ),
+        Arc::new(LocalCache::open_memory().unwrap()),
+        None,
+    )
+    .with_ontology_source(Some(OntologySource::parse(&single_json_url).unwrap()));
+    let remote_single = eng_http_json.current_ontology(false).await.unwrap();
+    assert_eq!(remote_single.version, v2_ver, "check 130: single remote HTTPS JSON overlay loaded cleanly");
+    let sidecar_pub: Value = http
+        .post(format!("{sidecar_base}/v1/ontology/publish"))
+        .header("Authorization", "Bearer tok-user-a")
+        .json(&json!({ "target": adls_base, "refresh": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sidecar_pub["ok"], true, "check 130: HTTP sidecar POST /v1/ontology/publish ok");
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -2912,8 +3222,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 122,
-            "suite_total": 122,
+            "suite_passed": 130,
+            "suite_total": 130,
             "vector_spotlight_ms": warm_vec_ms,
             "scale_1500_field_ms": scale_1500_ms,
             "discover_p50_ms": discover_ms,

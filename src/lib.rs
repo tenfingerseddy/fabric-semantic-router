@@ -5,5 +5,6 @@ pub mod engine;
 pub mod fabric;
 pub mod http;
 pub mod mcp;
+pub mod onelake;
 pub mod ontology;
 pub mod vector;

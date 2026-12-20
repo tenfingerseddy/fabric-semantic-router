@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.0 (2026-12-21)
+
+- Added shared portable **OneLake & HTTPS Virtual Ontology** store (`src/onelake.rs`) so an entire organization shares one certified `Files/ontology/v1/` artifact natively inside Microsoft Fabric (with `current.json` pointer, immutable `snapshots/<version>/ontology.json` + `gaps.json`, and `events/<id>.json` audit log).
+- Upgraded `--ontology` to accept `onelake://<Workspace>/<Lakehouse>.Lakehouse/Files/ontology/v1`, single OneLake JSON files, `https://...` Git raw URLs, or local files, with automatic `https://storage.azure.com/.default` Entra/SPN/OBO token acquisition and HTTP `If-None-Match` / `304 Not Modified` ETag hot-reload caching.
+- Added `discover --publish-ontology onelake://...` and HTTP sidecar `POST /v1/ontology/publish`: preserves existing human-certified definitions from OneLake, blocks raw data keys (`rawDax`, `rows`, `cells`, `sampleValues`, `distinctValues`) via metadata-only guardrails, and writes atomically using ADLS Gen2 3-step staging (`PUT ?resource=file` -> `PATCH append` -> `PATCH flush` -> `PUT x-ms-rename-source` + `If-Match`/`If-None-Match: *`) with automatic temp cleanup on HTTP 412 race conflicts.
+- Expanded automated release verification suite to `130 / 130` checks (`0` clippy warnings).
+
 ## v0.9.0 (2026-12-21)
 
 - Percent-encoded Fabric REST `continuationToken` values (`+`, `/`, `=`, `&`) in pagination URLs so 100+ workspace/model tenants never fail Page 2+ with HTTP 400.

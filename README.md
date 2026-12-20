@@ -32,21 +32,26 @@ Microsoft Fabric Ontology is also TMDL under the hood, yet it forces you to copy
 6. **`ontology_resolve`:** Resolves a business term or synonym to its canonical metric or concept, preferring `certified` items and flagging `conflicted` terms as ambiguous.
 7. **`ontology_lineage`:** Returns full provenance, model bindings, DAX/schema hashes, additivity safety, and verified cross-model links for any metric or concept.
 
-## Virtual Ontology CLI, HTTP Sidecar, and Apache Ossie Export
+## Shared Portable OneLake Ontology, HTTP MCP, and Apache Ossie Export
 
-Auto-draft a schema-valid Virtual Ontology (`schemas/virtual-ontology.v1.schema.json`) and separate Gap Queue (`schemas/gaps.v1.schema.json`) from your live models without overwriting human-certified definitions:
+Publish one shared, portable Virtual Ontology (`schemas/virtual-ontology.v1.schema.json`) straight into a Microsoft Fabric Lakehouse (`Files/ontology/v1/`) so every user and AI tool reads the same certified truth via Entra ID and `ETag` 304 caching (or draft locally):
 
 ```bash
-./target/release/fabric-semantic-router discover --draft-ontology ./ontology-out
-./target/release/fabric-semantic-router --ontology ./ontology-out/ontology.v1.json discover revenue
-./target/release/fabric-semantic-router --ontology ./ontology-out/ontology.v1.json export --format ossie > ontology.ossie.yaml
+# Publish once to shared OneLake (preserves human-certified edits, atomic ADLS Gen2 3-step write):
+./target/release/fabric-semantic-router discover --publish-ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1"
+
+# Every user/agent reads the exact same shared OneLake ontology (or an https:// Git raw URL or local file):
+./target/release/fabric-semantic-router --ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" discover revenue
+
+# Export stateless Apache Ossie YAML or quantized Vector Spotlight JSON:
+./target/release/fabric-semantic-router --ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" export --format ossie > ontology.ossie.yaml
 ./target/release/fabric-semantic-router export --format spotlight --model "Sales" > sales.spotlight.json
 ```
 
 Run as a standard stateless Streamable HTTP MCP server (`POST /mcp`) plus REST JSON sidecar (`/health`, `/v1/discover`, `/v1/peek`, `/v1/query`, `/v1/explain`, `/v1/spotlight`, `/v1/ontology/*`) for external apps, Foundry, Copilot Studio, and agents (optionally forwarding per-user `Authorization: Bearer <token>` OBO tokens with strict per-user RLS cache isolation):
 
 ```bash
-./target/release/fabric-semantic-router --ontology ./ontology-out/ontology.v1.json --http 127.0.0.1:8787
+./target/release/fabric-semantic-router --ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" --http 127.0.0.1:8787
 ```
 
 ## Quickstart
@@ -83,7 +88,7 @@ Pass `["--workspace", "Finance Prod"]` in `args` to scope to one workspace.
 ## Run the Automated Verification Suite
 
 ```bash
-# Offline 122-check HTTP/2 mock suite + cold-boot & cache speed bars:
+# Offline 130-check HTTP/2 mock suite + cold-boot & cache speed bars:
 ./eval.sh
 
 # Live Microsoft Fabric speed & fidelity benchmark on your own workspace:

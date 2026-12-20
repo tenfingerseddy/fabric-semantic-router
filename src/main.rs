@@ -6,6 +6,7 @@ use fabric_semantic_router::engine::{RouterEngine, SingleQuerySpec};
 use fabric_semantic_router::fabric::FabricClient;
 use fabric_semantic_router::http::serve_http;
 use fabric_semantic_router::mcp::serve_stdio;
+use fabric_semantic_router::onelake::OntologySource;
 use fabric_semantic_router::ontology;
 use std::path::PathBuf;
 
@@ -20,9 +21,10 @@ struct Cli {
     #[arg(long, global = true)]
     workspace: Option<String>,
 
-    /// Optional path to a Virtual Ontology JSON overlay (hot-reloaded on change).
+    /// Optional Virtual Ontology source: local JSON path, OneLake URI
+    /// (`onelake://<Workspace>/<Lakehouse>.Lakehouse/Files/ontology/v1`), or `https://...` URL.
     #[arg(long, global = true)]
-    ontology: Option<PathBuf>,
+    ontology: Option<String>,
 
     /// Optional local HTTP JSON sidecar address (e.g. 127.0.0.1:8787) instead of stdio MCP.
     #[arg(long, global = true)]
@@ -44,9 +46,13 @@ enum Cmd {
         query: Option<String>,
         #[arg(long)]
         refresh: bool,
-        /// Write auto-drafted ontology.v1.json and gaps.v1.json into this directory.
+        /// Write auto-drafted ontology.v1.json and gaps.v1.json into this local directory.
         #[arg(long = "draft-ontology")]
         draft_ontology: Option<PathBuf>,
+        /// Draft (preserving certified items) and atomically publish to a shared OneLake folder
+        /// (`onelake://<Workspace>/<Lakehouse>.Lakehouse/Files/ontology/v1`).
+        #[arg(long = "publish-ontology")]
+        publish_ontology: Option<String>,
     },
     /// Export the Virtual Ontology or a model Vector Spotlight index (stateless, zero raw rows).
     Export {
@@ -104,8 +110,13 @@ async fn main() -> Result<()> {
 
     let fabric = FabricClient::new(http, auth);
     let cache = shared_cache(None)?;
+    let ont_source = cli
+        .ontology
+        .as_deref()
+        .map(OntologySource::parse)
+        .transpose()?;
     let engine = RouterEngine::new(fabric, cache, cli.workspace.clone())
-        .with_ontology_path(cli.ontology.clone());
+        .with_ontology_source(ont_source);
 
     match cli.cmd {
         None => {
@@ -119,7 +130,13 @@ async fn main() -> Result<()> {
             query,
             refresh,
             draft_ontology,
+            publish_ontology,
         }) => {
+            if let Some(target) = publish_ontology {
+                let receipt = engine.publish_ontology(&target, refresh).await?;
+                println!("{}", serde_json::to_string_pretty(&receipt)?);
+                return Ok(());
+            }
             if let Some(out_dir) = draft_ontology {
                 std::fs::create_dir_all(&out_dir)?;
                 let drafted = engine.draft_ontology(refresh).await?;

@@ -27,6 +27,7 @@ pub fn build_router(engine: RouterEngine) -> Router {
         .route("/v1/ontology/resolve", post(http_ont_resolve))
         .route("/v1/ontology/lineage", post(http_ont_lineage))
         .route("/v1/ontology/draft", post(http_ont_draft))
+        .route("/v1/ontology/publish", post(http_ont_publish))
         .with_state(engine)
 }
 
@@ -248,6 +249,22 @@ async fn http_ont_draft(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let eng = scoped_engine(&eng, &headers);
     eng.draft_ontology(body["refresh"].as_bool().unwrap_or(false))
+        .await
+        .map(Json)
+        .map_err(err_resp)
+}
+
+async fn http_ont_publish(
+    State(eng): State<RouterEngine>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let eng = scoped_engine(&eng, &headers);
+    let target = body["target"]
+        .as_str()
+        .or_else(|| body["base_url"].as_str())
+        .unwrap_or("");
+    eng.publish_ontology(target, body["refresh"].as_bool().unwrap_or(false))
         .await
         .map(Json)
         .map_err(err_resp)

@@ -15,6 +15,7 @@ use tokio::sync::RwLock;
 
 pub const FABRIC_RESOURCE: &str = "https://api.fabric.microsoft.com";
 pub const PBI_RESOURCE: &str = "https://analysis.windows.net/powerbi/api";
+pub const STORAGE_RESOURCE: &str = "https://storage.azure.com";
 
 /// Microsoft first-party public client ("Power Query for Excel"), pre-consented across Entra tenants.
 const FIRST_PARTY_CLIENT_ID: &str = "a672d62c-fc7b-4e81-a576-e60dc46e951d";
@@ -57,7 +58,8 @@ impl AuthProvider {
             refresh_token: None,
         };
         map.insert(FABRIC_RESOURCE.to_string(), entry.clone());
-        map.insert(PBI_RESOURCE.to_string(), entry);
+        map.insert(PBI_RESOURCE.to_string(), entry.clone());
+        map.insert(STORAGE_RESOURCE.to_string(), entry);
         Self {
             http,
             mem: Arc::new(RwLock::new(map)),
@@ -112,6 +114,15 @@ impl AuthProvider {
         }
         if resource == PBI_RESOURCE {
             if let Ok(raw) = std::env::var("PBI_ACCESS_TOKEN") {
+                if !raw.trim().is_empty() {
+                    return Ok(token_from_raw(raw.trim()));
+                }
+            }
+        }
+        if resource == STORAGE_RESOURCE {
+            if let Ok(raw) = std::env::var("ONELAKE_ACCESS_TOKEN")
+                .or_else(|_| std::env::var("STORAGE_ACCESS_TOKEN"))
+            {
                 if !raw.trim().is_empty() {
                     return Ok(token_from_raw(raw.trim()));
                 }
@@ -239,6 +250,12 @@ impl AuthProvider {
                         .await
                     {
                         store.tokens.insert(FABRIC_RESOURCE.to_string(), fab);
+                    }
+                    if let Ok(stor) = self
+                        .redeem_refresh(&client_id, tenant, rt, STORAGE_RESOURCE)
+                        .await
+                    {
+                        store.tokens.insert(STORAGE_RESOURCE.to_string(), stor);
                     }
                 }
                 save_disk_store(&store)?;

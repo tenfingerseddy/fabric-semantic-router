@@ -8,6 +8,7 @@ use crate::dax::{
     validate_readonly_dax, FilterSpec,
 };
 use crate::fabric::{FabricClient, ModelSchema};
+use crate::onelake::{self, OntologySource, RemoteOntologyRead};
 use crate::ontology::{self, MetricSafety, VirtualOntology};
 use crate::vector;
 use anyhow::{anyhow, bail, Result};
@@ -69,8 +70,17 @@ fn default_max_rows() -> usize {
     500
 }
 
+#[derive(Clone, Debug)]
+struct CachedOntologyEntry {
+    ontology: VirtualOntology,
+    mtime: Option<SystemTime>,
+    etag: Option<String>,
+    version: String,
+    checked_at: Instant,
+}
+
 type OntologyCache =
-    Arc<tokio::sync::RwLock<std::collections::HashMap<String, (VirtualOntology, Option<SystemTime>)>>>;
+    Arc<tokio::sync::RwLock<std::collections::HashMap<String, CachedOntologyEntry>>>;
 type SpotlightCacheKey = (String, String, String, u64);
 type SpotlightCache = Arc<tokio::sync::RwLock<std::collections::HashMap<SpotlightCacheKey, Arc<vector::CompiledSpotlight>>>>;
 
@@ -79,7 +89,7 @@ pub struct RouterEngine {
     fabric: FabricClient,
     cache: Arc<LocalCache>,
     workspace_filter: Option<String>,
-    ontology_path: Option<PathBuf>,
+    ontology_source: Option<OntologySource>,
     ontology_state: OntologyCache,
     spotlight_cache: SpotlightCache,
 }
@@ -94,14 +104,19 @@ impl RouterEngine {
             fabric,
             cache,
             workspace_filter,
-            ontology_path: None,
+            ontology_source: None,
             ontology_state: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             spotlight_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
         }
     }
 
     pub fn with_ontology_path(mut self, path: Option<PathBuf>) -> Self {
-        self.ontology_path = path;
+        self.ontology_source = path.map(OntologySource::LocalFile);
+        self
+    }
+
+    pub fn with_ontology_source(mut self, source: Option<OntologySource>) -> Self {
+        self.ontology_source = source;
         self
     }
 
@@ -113,7 +128,7 @@ impl RouterEngine {
             fabric: self.fabric.with_bearer_token(bearer),
             cache: self.cache.clone(),
             workspace_filter: self.workspace_filter.clone(),
-            ontology_path: self.ontology_path.clone(),
+            ontology_source: self.ontology_source.clone(),
             ontology_state: self.ontology_state.clone(),
             spotlight_cache: self.spotlight_cache.clone(),
         }
@@ -148,7 +163,7 @@ impl RouterEngine {
     }
 
     async fn ontology_scope_key(&self) -> Result<String> {
-        if self.ontology_path.is_some() {
+        if self.ontology_source.is_some() {
             Ok("shared".to_string())
         } else {
             self.fabric.auth().user_hash().await
@@ -156,7 +171,7 @@ impl RouterEngine {
     }
 
     async fn cached_ontology(&self) -> Option<VirtualOntology> {
-        if self.ontology_path.is_some() {
+        if self.ontology_source.is_some() {
             return self.current_ontology(false).await.ok();
         }
         let scope = self.fabric.auth().user_hash().await.ok()?;
@@ -164,45 +179,176 @@ impl RouterEngine {
             .read()
             .await
             .get(&scope)
-            .map(|(o, _)| o.clone())
+            .map(|e| e.ontology.clone())
     }
 
-    /// Load or hot-reload the Virtual Ontology overlay (or auto-draft per user in memory if no file is set),
-    /// keeping SQLite FTS5 `ontology_fts` in sync and strictly isolated per OBO user when auto-drafted.
+    /// Load or hot-reload the Virtual Ontology overlay (local file, shared OneLake `Files/ontology/v1/`,
+    /// single OneLake/HTTPS JSON with `ETag` 304 caching, or auto-drafted per OBO user),
+    /// keeping SQLite FTS5 `ontology_fts` in sync for < 2 ms search.
     pub async fn current_ontology(&self, refresh: bool) -> Result<VirtualOntology> {
-        if let Some(path) = &self.ontology_path {
-            let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-            if !refresh {
-                let guard = self.ontology_state.read().await;
-                if let Some((ont, saved_mtime)) = guard.get("shared") {
-                    if *saved_mtime == mtime {
-                        return Ok(ont.clone());
+        if let Some(source) = &self.ontology_source {
+            match source {
+                OntologySource::LocalFile(path) => {
+                    let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+                    if !refresh {
+                        let guard = self.ontology_state.read().await;
+                        if let Some(entry) = guard.get("shared") {
+                            if entry.mtime == mtime {
+                                return Ok(entry.ontology.clone());
+                            }
+                        }
+                    }
+                    let ont = ontology::load_ontology_file(path)?;
+                    self.cache.index_ontology_scoped("shared", &ont)?;
+                    self.ontology_state.write().await.insert(
+                        "shared".to_string(),
+                        CachedOntologyEntry {
+                            version: ont.version.clone(),
+                            ontology: ont.clone(),
+                            mtime,
+                            etag: None,
+                            checked_at: Instant::now(),
+                        },
+                    );
+                    return Ok(ont);
+                }
+                OntologySource::OneLakeBase { base_url } => {
+                    let cached = self.ontology_state.read().await.get("shared").cloned();
+                    if !refresh {
+                        if let Some(ref entry) = cached {
+                            if entry.checked_at.elapsed().as_secs() < 15 {
+                                return Ok(entry.ontology.clone());
+                            }
+                        }
+                    }
+                    let res = onelake::read_onelake_v1(
+                        self.fabric.http(),
+                        self.fabric.auth(),
+                        base_url,
+                        cached.as_ref().and_then(|e| e.etag.as_deref()),
+                        cached.as_ref().map(|e| e.version.as_str()),
+                    )
+                    .await?;
+                    match res {
+                        Some(RemoteOntologyRead::NotModified { etag }) => {
+                            if let Some(mut entry) = cached {
+                                entry.checked_at = Instant::now();
+                                if etag.is_some() {
+                                    entry.etag = etag;
+                                }
+                                let ont = entry.ontology.clone();
+                                self.ontology_state
+                                    .write()
+                                    .await
+                                    .insert("shared".to_string(), entry);
+                                return Ok(ont);
+                            }
+                            bail!("OneLake returned 304 Not Modified without a cached ontology");
+                        }
+                        Some(RemoteOntologyRead::Loaded {
+                            ontology: ont_box,
+                            etag,
+                            version,
+                        }) => {
+                            let ont = *ont_box;
+                            self.cache.index_ontology_scoped("shared", &ont)?;
+                            self.ontology_state.write().await.insert(
+                                "shared".to_string(),
+                                CachedOntologyEntry {
+                                    ontology: ont.clone(),
+                                    mtime: None,
+                                    etag,
+                                    version,
+                                    checked_at: Instant::now(),
+                                },
+                            );
+                            return Ok(ont);
+                        }
+                        None => {
+                            bail!(
+                                "No shared ontology published yet at '{base_url}/current.json'. Run `discover --publish-ontology <onelake://...>` first."
+                            );
+                        }
+                    }
+                }
+                OntologySource::OneLakeFile { url } | OntologySource::HttpJson { url } => {
+                    let attach_storage = matches!(source, OntologySource::OneLakeFile { .. });
+                    let cached = self.ontology_state.read().await.get("shared").cloned();
+                    if !refresh {
+                        if let Some(ref entry) = cached {
+                            if entry.checked_at.elapsed().as_secs() < 15 {
+                                return Ok(entry.ontology.clone());
+                            }
+                        }
+                    }
+                    match onelake::read_remote_json(
+                        self.fabric.http(),
+                        self.fabric.auth(),
+                        url,
+                        attach_storage,
+                        cached.as_ref().and_then(|e| e.etag.as_deref()),
+                    )
+                    .await?
+                    {
+                        RemoteOntologyRead::NotModified { etag } => {
+                            if let Some(mut entry) = cached {
+                                entry.checked_at = Instant::now();
+                                if etag.is_some() {
+                                    entry.etag = etag;
+                                }
+                                let ont = entry.ontology.clone();
+                                self.ontology_state
+                                    .write()
+                                    .await
+                                    .insert("shared".to_string(), entry);
+                                return Ok(ont);
+                            }
+                            bail!("Remote ontology returned 304 Not Modified without a cached copy");
+                        }
+                        RemoteOntologyRead::Loaded {
+                            ontology: ont_box,
+                            etag,
+                            version,
+                        } => {
+                            let ont = *ont_box;
+                            self.cache.index_ontology_scoped("shared", &ont)?;
+                            self.ontology_state.write().await.insert(
+                                "shared".to_string(),
+                                CachedOntologyEntry {
+                                    ontology: ont.clone(),
+                                    mtime: None,
+                                    etag,
+                                    version,
+                                    checked_at: Instant::now(),
+                                },
+                            );
+                            return Ok(ont);
+                        }
                     }
                 }
             }
-            let ont = ontology::load_ontology_file(path)?;
-            self.cache.index_ontology_scoped("shared", &ont)?;
-            self.ontology_state
-                .write()
-                .await
-                .insert("shared".to_string(), (ont.clone(), mtime));
-            return Ok(ont);
         }
 
         let scope = self.fabric.auth().user_hash().await?;
         if !refresh {
             let guard = self.ontology_state.read().await;
-            if let Some((ont, _)) = guard.get(&scope) {
-                return Ok(ont.clone());
+            if let Some(entry) = guard.get(&scope) {
+                return Ok(entry.ontology.clone());
             }
         }
         let models = self.ensure_catalog(refresh, None).await?;
         let (ont, _) = ontology::draft_from_models(&models, None);
         self.cache.index_ontology_scoped(&scope, &ont)?;
-        self.ontology_state
-            .write()
-            .await
-            .insert(scope, (ont.clone(), None));
+        self.ontology_state.write().await.insert(
+            scope,
+            CachedOntologyEntry {
+                version: ont.version.clone(),
+                ontology: ont.clone(),
+                mtime: None,
+                etag: None,
+                checked_at: Instant::now(),
+            },
+        );
         Ok(ont)
     }
 
@@ -374,7 +520,7 @@ impl RouterEngine {
         let t0 = Instant::now();
         let user_hash = self.fabric.auth().user_hash().await?;
         let mut models = self.ensure_catalog(refresh, workspace).await?;
-        let overlay = if self.ontology_path.is_some() {
+        let overlay = if self.ontology_source.is_some() {
             Some(self.current_ontology(refresh).await?)
         } else {
             None
@@ -1126,7 +1272,7 @@ impl RouterEngine {
                 });
             }
             // Enforce certified/overlay non_additive SUM/SUMX blocks even if model DAX was hidden
-            if self.ontology_path.is_some() {
+            if self.ontology_source.is_some() {
                 let upper = raw_dax.to_uppercase();
                 if upper.contains("SUM(") || upper.contains("SUMX(") {
                     for m in &schema.measures {
@@ -2027,27 +2173,104 @@ impl RouterEngine {
     }
 
     /// Auto-draft a schema-valid Virtual Ontology + companion Gap Queue from live models,
-    /// preserving any existing human-certified items from `--ontology` if configured.
+    /// preserving any existing human-certified items from `--ontology` (local file, OneLake, or HTTPS).
     pub async fn draft_ontology(&self, refresh: bool) -> Result<Value> {
         let t0 = Instant::now();
-        let existing = self
-            .ontology_path
-            .as_deref()
-            .filter(|p| p.exists())
-            .and_then(|p| ontology::load_ontology_file(p).ok());
+        let existing = if self.ontology_source.is_some() {
+            self.current_ontology(false).await.ok()
+        } else {
+            None
+        };
         let models = self.ensure_catalog(refresh, None).await?;
         let (ont, gaps) = ontology::draft_from_models(&models, existing.as_ref());
         let scope = self.ontology_scope_key().await?;
         self.cache.index_ontology_scoped(&scope, &ont)?;
-        self.ontology_state
-            .write()
-            .await
-            .insert(scope, (ont.clone(), None));
+        self.ontology_state.write().await.insert(
+            scope,
+            CachedOntologyEntry {
+                version: ont.version.clone(),
+                ontology: ont.clone(),
+                mtime: None,
+                etag: None,
+                checked_at: Instant::now(),
+            },
+        );
         Ok(json!({
             "ontology": ont,
             "gaps": gaps,
             "elapsed_ms": elapsed_ms(t0),
         }))
+    }
+
+    /// Draft from live Fabric models (preserving any existing human-certified definitions already stored
+    /// at the target OneLake store or configured `--ontology`) and atomically publish a versioned snapshot
+    /// + `current.json` pointer + audit event to shared OneLake `Files/ontology/v1/`.
+    pub async fn publish_ontology(&self, target: &str, refresh: bool) -> Result<Value> {
+        let t0 = Instant::now();
+        let src = OntologySource::parse(target)?;
+        let base_url = match src {
+            OntologySource::OneLakeBase { base_url } => base_url,
+            other => bail!(
+                "publish_ontology target must be a OneLake base folder (e.g. onelake://<Workspace>/<Lakehouse>.Lakehouse/Files/ontology/v1), got '{}'",
+                other.display_label()
+            ),
+        };
+        // Load existing certified definitions from target OneLake store first (fallback to configured source)
+        let existing = match onelake::read_onelake_v1(
+            self.fabric.http(),
+            self.fabric.auth(),
+            &base_url,
+            None,
+            None,
+        )
+        .await
+        .ok()
+        .flatten()
+        {
+            Some(RemoteOntologyRead::Loaded { ontology, .. }) => Some(*ontology),
+            _ => {
+                if self.ontology_source.is_some() {
+                    self.current_ontology(false).await.ok()
+                } else {
+                    None
+                }
+            }
+        };
+
+        let models = self.ensure_catalog(refresh, None).await?;
+        let (mut ont, gaps) = ontology::draft_from_models(&models, existing.as_ref());
+        // Ensure each published snapshot gets a distinct immutable version string
+        if existing.as_ref().map(|e| e.version.as_str()) == Some(ont.version.as_str()) {
+            ont.version = format!(
+                "{}-{}",
+                ont.version,
+                chrono::Utc::now().format("%Y%m%d%H%M%S")
+            );
+        }
+
+        let mut receipt = onelake::publish_onelake_v1(
+            self.fabric.http(),
+            self.fabric.auth(),
+            &base_url,
+            &ont,
+            Some(&gaps),
+            "fabric-semantic-router",
+        )
+        .await?;
+
+        self.cache.index_ontology_scoped("shared", &ont)?;
+        self.ontology_state.write().await.insert(
+            "shared".to_string(),
+            CachedOntologyEntry {
+                version: ont.version.clone(),
+                ontology: ont,
+                mtime: None,
+                etag: receipt["etag"].as_str().map(ToString::to_string),
+                checked_at: Instant::now(),
+            },
+        );
+        receipt["elapsed_ms"] = json!(elapsed_ms(t0));
+        Ok(receipt)
     }
 
     /// Tool 5: `ontology_search` — < 2 ms FTS5 search across Virtual Ontology collections and synonyms.

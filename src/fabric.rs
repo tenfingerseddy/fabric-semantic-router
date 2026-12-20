@@ -118,6 +118,10 @@ impl FabricClient {
         &self.auth
     }
 
+    pub fn http(&self) -> &Client {
+        &self.http
+    }
+
     /// Clone this client sharing the warm HTTP/2 pool, scoped to a delegated per-request Bearer token.
     pub fn with_bearer_token(&self, bearer: &str) -> Self {
         Self {
