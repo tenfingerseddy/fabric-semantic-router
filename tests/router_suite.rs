@@ -3214,6 +3214,121 @@ async fn full_24_check_suite_and_speed_bars() {
         .unwrap();
     assert_eq!(sidecar_pub["ok"], true, "check 130: HTTP sidecar POST /v1/ontology/publish ok");
 
+    // Check 131: Sub-second OneLake atomic rollback restores previousVersion and logs a rollback audit event
+    let v3_ver = sidecar_pub["version"].as_str().unwrap().to_string();
+    let rb_receipt = eng_a.rollback_ontology(&adls_base, None).await.unwrap();
+    assert_eq!(rb_receipt["ok"], true, "check 131: rollback_ontology ok");
+    assert_eq!(rb_receipt["rolled_back_from"], json!(v3_ver), "check 131: recorded rolled_back_from");
+    assert_eq!(rb_receipt["current_version"], json!(v2_ver), "check 131: rolled back cleanly to v2");
+    let b_after_rb = eng_shared_b.current_ontology(true).await.unwrap();
+    assert_eq!(b_after_rb.version, v2_ver, "check 131: User B sees rolled-back v2 immediately");
+    let has_rb_event = adls.files.lock().unwrap().iter().any(|(k, (bytes, _))| {
+        k.contains("/events/evt-")
+            && serde_json::from_slice::<Value>(bytes)
+                .ok()
+                .map(|v| v["kind"] == "rollback")
+                .unwrap_or(false)
+    });
+    assert!(has_rb_event, "check 131: rollback appended kind='rollback' audit event in events/");
+
+    // Check 132: Named rollback restores any immutable snapshot & missing snapshot aborts safely BEFORE flipping current.json
+    let bad_rb = eng_a.rollback_ontology(&adls_base, Some("nonexistent-v99")).await;
+    assert!(bad_rb.is_err(), "check 132: missing snapshot target rejected cleanly");
+    let named_rb = eng_a.rollback_ontology(&adls_base, Some(&v1_ver)).await.unwrap();
+    assert_eq!(named_rb["current_version"], json!(v1_ver), "check 132: named rollback restored v1");
+
+    // Check 133: HTTP sidecar POST /v1/ontology/rollback works with OBO Bearer token
+    let sidecar_rb: Value = http
+        .post(format!("{sidecar_base}/v1/ontology/rollback"))
+        .header("Authorization", "Bearer tok-user-a")
+        .json(&json!({ "target": adls_base, "to_version": v2_ver }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sidecar_rb["ok"], true, "check 133: HTTP sidecar POST /v1/ontology/rollback ok");
+    assert_eq!(sidecar_rb["current_version"], json!(v2_ver), "check 133: HTTP rollback restored v2");
+
+    // Check 134: OneLake transient 429/503 throttling recovers transparently on read_onelake_v1 via onelake_send_with_retry
+    let ol_retry_hits = Arc::new(AtomicUsize::new(0));
+    let ol_retry_srv = ol_retry_hits.clone();
+    let ol_v2_bytes = adls
+        .files
+        .lock()
+        .unwrap()
+        .get(&format!("/WS/LH.Lakehouse/Files/ontology/v1/snapshots/{v2_ver}/ontology.json"))
+        .unwrap()
+        .0
+        .clone();
+    let ol_v2_srv = ol_v2_bytes.clone();
+    let ol_v2_ver_srv = v2_ver.to_string();
+    let ol_retry_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ol_retry_addr = ol_retry_listener.local_addr().unwrap();
+    let ol_retry_base = format!("http://{ol_retry_addr}/WS/LH.Lakehouse/Files/ontology/v1");
+    let ol_retry_app = Router::new().route(
+        "/*path",
+        get(move |Path(p): Path<String>| {
+            let hits = ol_retry_srv.clone();
+            let snap_bytes = ol_v2_srv.clone();
+            let ver = ol_v2_ver_srv.clone();
+            async move {
+                if p.ends_with("/current.json") {
+                    if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [("retry-after", "0".to_string())],
+                            "throttled",
+                        )
+                            .into_response();
+                    }
+                    let ptr = json!({
+                        "schemaVersion": "1.0",
+                        "currentVersion": ver,
+                        "updatedAt": "2026-12-21T06:00:00Z"
+                    });
+                    return (
+                        StatusCode::OK,
+                        [("etag", "\"etag-retry-1\"".to_string())],
+                        Json(ptr),
+                    )
+                        .into_response();
+                }
+                (
+                    StatusCode::OK,
+                    [("content-type", "application/json".to_string())],
+                    snap_bytes,
+                )
+                    .into_response()
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(ol_retry_listener, ol_retry_app).await.unwrap();
+    });
+    let eng_retry = RouterEngine::new(
+        FabricClient::with_bases(
+            http.clone(),
+            AuthProvider::with_static_token(http.clone(), "tok-user-a", "alice@contoso.com"),
+            &format!("{base}/v1"),
+            &format!("{base}/v1.0/myorg"),
+        ),
+        Arc::new(LocalCache::open_memory().unwrap()),
+        None,
+    )
+    .with_ontology_source(Some(OntologySource::parse(&ol_retry_base).unwrap()));
+    let retried_ont = eng_retry.current_ontology(true).await.unwrap();
+    assert_eq!(retried_ont.version, v2_ver, "check 134: OneLake GET recovered from HTTP 429 and loaded snapshot");
+    assert_eq!(ol_retry_hits.load(Ordering::SeqCst), 2, "check 134: retried once on 429");
+
+    // Check 135: Rollback on a single-version store (no previousVersion) fails cleanly without modifying current.json
+    let no_prev_rb = eng_retry.rollback_ontology(&ol_retry_base, None).await;
+    assert!(
+        no_prev_rb.is_err() && no_prev_rb.unwrap_err().to_string().contains("no previousVersion"),
+        "check 135: rollback with no previousVersion fails cleanly with actionable error"
+    );
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -3222,8 +3337,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 130,
-            "suite_total": 130,
+            "suite_passed": 135,
+            "suite_total": 135,
             "vector_spotlight_ms": warm_vec_ms,
             "scale_1500_field_ms": scale_1500_ms,
             "discover_p50_ms": discover_ms,

@@ -2273,6 +2273,45 @@ impl RouterEngine {
         Ok(receipt)
     }
 
+    /// Atomically roll back a shared OneLake `Files/ontology/v1/` store to `to_version`
+    /// (or `previousVersion` when omitted), append a rollback audit event, and refresh local FTS5.
+    pub async fn rollback_ontology(
+        &self,
+        target: &str,
+        to_version: Option<&str>,
+    ) -> Result<Value> {
+        let t0 = Instant::now();
+        let src = OntologySource::parse(target)?;
+        let base_url = match src {
+            OntologySource::OneLakeBase { base_url } => base_url,
+            other => bail!(
+                "rollback_ontology target must be a OneLake base folder (e.g. onelake://<Workspace>/<Lakehouse>.Lakehouse/Files/ontology/v1), got '{}'",
+                other.display_label()
+            ),
+        };
+        let (restored, mut receipt) = onelake::rollback_onelake_v1(
+            self.fabric.http(),
+            self.fabric.auth(),
+            &base_url,
+            to_version,
+            "fabric-semantic-router",
+        )
+        .await?;
+        self.cache.index_ontology_scoped("shared", &restored)?;
+        self.ontology_state.write().await.insert(
+            "shared".to_string(),
+            CachedOntologyEntry {
+                version: restored.version.clone(),
+                ontology: restored,
+                mtime: None,
+                etag: receipt["etag"].as_str().map(ToString::to_string),
+                checked_at: Instant::now(),
+            },
+        );
+        receipt["elapsed_ms"] = json!(elapsed_ms(t0));
+        Ok(receipt)
+    }
+
     /// Tool 5: `ontology_search` — < 2 ms FTS5 search across Virtual Ontology collections and synonyms.
     pub async fn ontology_search(
         &self,

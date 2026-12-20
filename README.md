@@ -40,6 +40,9 @@ Publish one shared, portable Virtual Ontology (`schemas/virtual-ontology.v1.sche
 # Publish once to shared OneLake (preserves human-certified edits, atomic ADLS Gen2 3-step write):
 ./target/release/fabric-semantic-router discover --publish-ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1"
 
+# Instant atomic rollback to previous (or named) immutable OneLake snapshot:
+./target/release/fabric-semantic-router rollback "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1"
+
 # Every user/agent reads the exact same shared OneLake ontology (or an https:// Git raw URL or local file):
 ./target/release/fabric-semantic-router --ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" discover revenue
 
@@ -88,7 +91,7 @@ Pass `["--workspace", "Finance Prod"]` in `args` to scope to one workspace.
 ## Run the Automated Verification Suite
 
 ```bash
-# Offline 130-check HTTP/2 mock suite + cold-boot & cache speed bars:
+# Offline 135-check HTTP/2 mock suite + cold-boot & cache speed bars:
 ./eval.sh
 
 # Live Microsoft Fabric speed & fidelity benchmark on your own workspace:

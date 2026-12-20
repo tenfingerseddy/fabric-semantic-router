@@ -96,6 +96,14 @@ enum Cmd {
         #[arg(long, default_value_t = 5)]
         top_k: usize,
     },
+    /// Atomically roll back a shared OneLake Virtual Ontology (`Files/ontology/v1/`) to its previous or named snapshot.
+    Rollback {
+        /// OneLake base URI (e.g. `onelake://<Workspace>/<Lakehouse>.Lakehouse/Files/ontology/v1`).
+        target: String,
+        /// Optional snapshot version to restore (defaults to `current.json`'s `previousVersion`).
+        #[arg(long = "to-version")]
+        to_version: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -222,6 +230,13 @@ async fn main() -> Result<()> {
                 .explain(&model, &measure, vec![], vec![], decompose_by.as_deref(), top_k)
                 .await?;
             println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        Some(Cmd::Rollback { target, to_version }) => {
+            let receipt = engine
+                .rollback_ontology(&target, to_version.as_deref())
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&receipt)?);
             Ok(())
         }
         Some(Cmd::Login { .. }) => unreachable!(),

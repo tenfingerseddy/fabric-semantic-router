@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 const ONELAKE_DFS_HOST: &str = "https://onelake.dfs.fabric.microsoft.com";
 const FORBIDDEN_DATA_KEYS: &[&str] = &["rawDax", "rows", "cells", "sampleValues", "distinctValues"];
@@ -146,8 +147,43 @@ pub fn assert_metadata_only(value: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Bounded retry on transient OneLake DFS / HTTPS throttling (`429/502/503/504`) and network blips.
+async fn onelake_send_with_retry<F>(mut make_req: F) -> Result<reqwest::Response>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    const MAX_ATTEMPTS: usize = 3;
+    let mut last_resp = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        let resp = match make_req().send().await {
+            Ok(r) => r,
+            Err(e) if (e.is_timeout() || e.is_connect()) && attempt + 1 < MAX_ATTEMPTS => {
+                let wait_ms = if attempt == 0 { 60 } else { 180 };
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let code = resp.status().as_u16();
+        let retryable = matches!(code, 429 | 502 | 503 | 504);
+        if !retryable || attempt + 1 == MAX_ATTEMPTS {
+            return Ok(resp);
+        }
+        let wait_ms = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|secs| secs.min(5) * 1000)
+            .unwrap_or_else(|| if attempt == 0 { 60 } else { 180 });
+        last_resp = Some(resp);
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    }
+    Ok(last_resp.unwrap())
+}
+
 /// Read the shared versioned OneLake `v1` store (`<base_url>/current.json` -> `snapshots/<ver>/ontology.json`)
-/// using `https://storage.azure.com` auth and `If-None-Match` ETag 304 caching.
+/// using `https://storage.azure.com` auth, bounded `429/503` retry, and `If-None-Match` ETag 304 caching.
 pub async fn read_onelake_v1(
     http: &Client,
     auth: &AuthProvider,
@@ -161,11 +197,16 @@ pub async fn read_onelake_v1(
         .await
         .context("Failed to acquire Azure Storage token (https://storage.azure.com/.default) for OneLake")?;
     let ptr_url = format!("{base}/current.json");
-    let mut req = http.get(&ptr_url).bearer_auth(&tok);
-    if let Some(etag) = cached_etag.filter(|s| !s.trim().is_empty()) {
-        req = req.header("If-None-Match", etag);
-    }
-    let resp = req.send().await.context("OneLake GET current.json failed")?;
+    let etag_hdr = cached_etag.filter(|s| !s.trim().is_empty()).map(ToString::to_string);
+    let resp = onelake_send_with_retry(|| {
+        let mut req = http.get(&ptr_url).bearer_auth(&tok);
+        if let Some(ref et) = etag_hdr {
+            req = req.header("If-None-Match", et);
+        }
+        req
+    })
+    .await
+    .context("OneLake GET current.json failed")?;
     let status = resp.status().as_u16();
     if status == 404 {
         return Ok(None);
@@ -199,10 +240,7 @@ pub async fn read_onelake_v1(
 
     let safe_ver = encode_component(&pointer.current_version);
     let snap_url = format!("{base}/snapshots/{safe_ver}/ontology.json");
-    let snap_resp = http
-        .get(&snap_url)
-        .bearer_auth(&tok)
-        .send()
+    let snap_resp = onelake_send_with_retry(|| http.get(&snap_url).bearer_auth(&tok))
         .await
         .context("OneLake GET snapshot ontology.json failed")?;
     if !snap_resp.status().is_success() {
@@ -226,7 +264,7 @@ pub async fn read_onelake_v1(
 }
 
 /// Read a single remote JSON ontology file (either OneLake file with `STORAGE_RESOURCE` auth or public/Git HTTPS)
-/// with `If-None-Match` ETag 304 caching.
+/// with bounded `429/503` retry and `If-None-Match` ETag 304 caching.
 pub async fn read_remote_json(
     http: &Client,
     auth: &AuthProvider,
@@ -234,18 +272,28 @@ pub async fn read_remote_json(
     attach_storage_auth: bool,
     cached_etag: Option<&str>,
 ) -> Result<RemoteOntologyRead> {
-    let mut req = http.get(url);
-    if attach_storage_auth {
-        let tok = auth
-            .token(STORAGE_RESOURCE)
-            .await
-            .context("Failed to acquire Azure Storage token (https://storage.azure.com/.default) for OneLake")?;
-        req = req.bearer_auth(&tok);
-    }
-    if let Some(etag) = cached_etag.filter(|s| !s.trim().is_empty()) {
-        req = req.header("If-None-Match", etag);
-    }
-    let resp = req.send().await.with_context(|| format!("GET {url} failed"))?;
+    let tok_opt = if attach_storage_auth {
+        Some(
+            auth.token(STORAGE_RESOURCE)
+                .await
+                .context("Failed to acquire Azure Storage token (https://storage.azure.com/.default) for OneLake")?,
+        )
+    } else {
+        None
+    };
+    let etag_hdr = cached_etag.filter(|s| !s.trim().is_empty()).map(ToString::to_string);
+    let resp = onelake_send_with_retry(|| {
+        let mut req = http.get(url);
+        if let Some(ref tok) = tok_opt {
+            req = req.bearer_auth(tok);
+        }
+        if let Some(ref et) = etag_hdr {
+            req = req.header("If-None-Match", et);
+        }
+        req
+    })
+    .await
+    .with_context(|| format!("GET {url} failed"))?;
     let status = resp.status().as_u16();
     if status == 304 {
         let etag = resp
@@ -500,6 +548,132 @@ pub async fn publish_onelake_v1(
         "links": ont.links.len(),
         "gaps": gaps.map(|g| g.gaps.len()).unwrap_or(0),
     }))
+}
+
+/// Atomically roll back `current.json` in a shared OneLake `Files/ontology/v1/` store to
+/// `to_version` (or `pointer.previous_version` when omitted), verifying the target immutable
+/// snapshot exists and is metadata-only before flipping `current.json` with `If-Match` concurrency.
+pub async fn rollback_onelake_v1(
+    http: &Client,
+    auth: &AuthProvider,
+    base_url: &str,
+    to_version: Option<&str>,
+    actor: &str,
+) -> Result<(VirtualOntology, Value)> {
+    let base = base_url.trim_end_matches('/');
+    let tok = auth
+        .token(STORAGE_RESOURCE)
+        .await
+        .context("Failed to acquire Azure Storage token (https://storage.azure.com/.default) for OneLake rollback")?;
+
+    let ptr_url = format!("{base}/current.json");
+    let cur_resp = onelake_send_with_retry(|| http.get(&ptr_url).bearer_auth(&tok)).await?;
+    if cur_resp.status().as_u16() == 404 {
+        bail!("No current.json pointer found at '{base}'; nothing to roll back.");
+    }
+    if !cur_resp.status().is_success() {
+        bail!(
+            "OneLake rollback read current.json failed with HTTP {}",
+            cur_resp.status()
+        );
+    }
+    let cur_etag = cur_resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let cur_ptr: OntologyPointer = cur_resp.json().await?;
+
+    let target_ver = match to_version.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => v.to_string(),
+        None => cur_ptr
+            .previous_version
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow!(
+                    "Cannot roll back '{}': current.json has no previousVersion (pass --to-version to pick a snapshot).",
+                    cur_ptr.current_version
+                )
+            })?,
+    };
+    if target_ver == cur_ptr.current_version {
+        bail!("Shared ontology is already at version '{target_ver}'.");
+    }
+
+    // Verify target snapshot exists and passes metadata-only + schema validation BEFORE flipping current.json
+    let safe_ver = encode_component(&target_ver);
+    let snap_url = format!("{base}/snapshots/{safe_ver}/ontology.json");
+    let snap_resp = onelake_send_with_retry(|| http.get(&snap_url).bearer_auth(&tok)).await?;
+    if !snap_resp.status().is_success() {
+        bail!(
+            "Rollback aborted: target snapshot '{target_ver}' not readable at '{snap_url}' (HTTP {}).",
+            snap_resp.status()
+        );
+    }
+    let raw_snap: Value = snap_resp.json().await?;
+    assert_metadata_only(&raw_snap)?;
+    let restored: VirtualOntology = serde_json::from_value(raw_snap)?;
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let new_ptr = OntologyPointer {
+        schema_version: restored.schema_version.clone(),
+        current_version: target_ver.clone(),
+        previous_version: Some(cur_ptr.current_version.clone()),
+        updated_at: now.clone(),
+        promotion_source: Some("router_rollback".to_string()),
+    };
+    let expected = cur_etag.as_deref().map(Some);
+    let new_etag = put_onelake_adls_json(
+        http,
+        &ptr_url,
+        &tok,
+        &serde_json::to_value(&new_ptr)?,
+        expected,
+        "current.json rollback",
+    )
+    .await?;
+
+    let ev_id = format!(
+        "evt-{:x}-{}",
+        chrono::Utc::now().timestamp_millis(),
+        WRITE_NONCE.fetch_add(1, Ordering::Relaxed)
+    );
+    let audit = OntologyAuditEvent {
+        id: ev_id.clone(),
+        kind: "rollback".to_string(),
+        version: target_ver.clone(),
+        previous_version: Some(cur_ptr.current_version.clone()),
+        actor: actor.to_string(),
+        at: now,
+        promotion_source: Some("router_rollback".to_string()),
+        summary: format!(
+            "Rolled back shared Virtual Ontology from {} to {}",
+            cur_ptr.current_version, target_ver
+        ),
+    };
+    let ev_url = format!("{base}/events/{}.json", encode_component(&ev_id));
+    let _ = put_onelake_adls_json(
+        http,
+        &ev_url,
+        &tok,
+        &serde_json::to_value(&audit)?,
+        None,
+        "rollback audit event",
+    )
+    .await;
+
+    let receipt = json!({
+        "ok": true,
+        "base_url": base,
+        "pointer_url": ptr_url,
+        "snapshot_url": snap_url,
+        "event_url": ev_url,
+        "rolled_back_from": cur_ptr.current_version,
+        "current_version": target_ver,
+        "etag": new_etag,
+    });
+    Ok((restored, receipt))
 }
 
 fn is_onelake_url(url: &str) -> bool {

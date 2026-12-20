@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Added atomic sub-second OneLake ontology rollback (`rollback <onelake://...> [--to-version <ver>]` CLI + `POST /v1/ontology/rollback` HTTP sidecar): validates the target immutable snapshot before flipping `current.json` with `If-Match` concurrency and appends a `kind: "rollback"` audit event in `events/`.
+- Added bounded `429/502/503/504` (honoring `Retry-After`) and transient connect/timeout retries (`onelake_send_with_retry`) across shared OneLake and HTTPS ontology reads.
+- Expanded automated release verification suite to `135 / 135` checks (`0` clippy warnings).
+
 ## v1.0.0 (2026-12-21)
 
 - Added shared portable **OneLake & HTTPS Virtual Ontology** store (`src/onelake.rs`) so an entire organization shares one certified `Files/ontology/v1/` artifact natively inside Microsoft Fabric (with `current.json` pointer, immutable `snapshots/<version>/ontology.json` + `gaps.json`, and `events/<id>.json` audit log).
