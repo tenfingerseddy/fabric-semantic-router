@@ -4,10 +4,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
-# 1. Plain-English doc hygiene check (PLAN <= 80 lines, zero em/en dashes)
+# 1. Plain-English doc hygiene & OSS privacy guardrail (PLAN <= 80 lines, zero em/en dashes, zero internal names)
 python3 - <<'PY'
 from pathlib import Path
-import sys
+import re, subprocess, sys
 
 errors = []
 plan = Path("PLAN.md").read_text(encoding="utf-8")
@@ -21,6 +21,28 @@ for name in ("PLAN.md", "EVAL.md", "README.md"):
     text = p.read_text(encoding="utf-8")
     if "\u2014" in text or "\u2013" in text:
         errors.append(f"{name} contains em/en dash")
+
+banned = re.compile(r"\b(graphicus|nexwave|omarchy|northstar|ftl64|rayfin|herdr|head-mvp|t67m)\b|corr-\d+", re.IGNORECASE)
+tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+for f in tracked:
+    if f == "eval.sh":
+        continue
+    p = Path(f)
+    if not p.exists() or p.suffix in {".png", ".jpg", ".ico", ".wasm"}:
+        continue
+    try:
+        txt = p.read_text(encoding="utf-8")
+    except Exception:
+        continue
+    m = banned.search(txt)
+    if m:
+        errors.append(f"tracked file {f} contains internal term '{m.group(0)}'")
+
+head_msg = subprocess.check_output(["git", "log", "-1", "--pretty=%B"], text=True)
+m = banned.search(head_msg)
+if m:
+    errors.append(f"HEAD commit message contains internal term '{m.group(0)}'")
+
 if errors:
     for e in errors:
         print(f"eval-doc-error: {e}", file=sys.stderr)
