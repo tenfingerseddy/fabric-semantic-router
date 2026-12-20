@@ -68,7 +68,8 @@ fn default_max_rows() -> usize {
     500
 }
 
-type OntologyCache = Arc<tokio::sync::RwLock<Option<(VirtualOntology, Option<SystemTime>)>>>;
+type OntologyCache =
+    Arc<tokio::sync::RwLock<std::collections::HashMap<String, (VirtualOntology, Option<SystemTime>)>>>;
 type SpotlightCacheKey = (String, String, String, u64);
 type SpotlightCache = Arc<tokio::sync::RwLock<std::collections::HashMap<SpotlightCacheKey, Arc<vector::CompiledSpotlight>>>>;
 
@@ -93,7 +94,7 @@ impl RouterEngine {
             cache,
             workspace_filter,
             ontology_path: None,
-            ontology_state: Arc::new(tokio::sync::RwLock::new(None)),
+            ontology_state: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             spotlight_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
         }
     }
@@ -145,44 +146,67 @@ impl RouterEngine {
         compiled
     }
 
-    /// Load or hot-reload the Virtual Ontology overlay (or auto-draft in memory if no file is set),
-    /// keeping SQLite FTS5 `ontology_fts` in sync for < 2 ms search.
+    async fn ontology_scope_key(&self) -> Result<String> {
+        if self.ontology_path.is_some() {
+            Ok("shared".to_string())
+        } else {
+            self.fabric.auth().user_hash().await
+        }
+    }
+
+    async fn cached_ontology(&self) -> Option<VirtualOntology> {
+        if self.ontology_path.is_some() {
+            return self.current_ontology(false).await.ok();
+        }
+        let scope = self.fabric.auth().user_hash().await.ok()?;
+        self.ontology_state
+            .read()
+            .await
+            .get(&scope)
+            .map(|(o, _)| o.clone())
+    }
+
+    /// Load or hot-reload the Virtual Ontology overlay (or auto-draft per user in memory if no file is set),
+    /// keeping SQLite FTS5 `ontology_fts` in sync and strictly isolated per OBO user when auto-drafted.
     pub async fn current_ontology(&self, refresh: bool) -> Result<VirtualOntology> {
         if let Some(path) = &self.ontology_path {
             let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
             if !refresh {
                 let guard = self.ontology_state.read().await;
-                if let Some((ont, saved_mtime)) = guard.as_ref() {
+                if let Some((ont, saved_mtime)) = guard.get("shared") {
                     if *saved_mtime == mtime {
                         return Ok(ont.clone());
                     }
                 }
             }
             let ont = ontology::load_ontology_file(path)?;
-            self.cache.index_ontology(&ont)?;
-            *self.ontology_state.write().await = Some((ont.clone(), mtime));
+            self.cache.index_ontology_scoped("shared", &ont)?;
+            self.ontology_state
+                .write()
+                .await
+                .insert("shared".to_string(), (ont.clone(), mtime));
             return Ok(ont);
         }
 
+        let scope = self.fabric.auth().user_hash().await?;
         if !refresh {
             let guard = self.ontology_state.read().await;
-            if let Some((ont, _)) = guard.as_ref() {
+            if let Some((ont, _)) = guard.get(&scope) {
                 return Ok(ont.clone());
             }
         }
         let models = self.ensure_catalog(refresh, None).await?;
         let (ont, _) = ontology::draft_from_models(&models, None);
-        self.cache.index_ontology(&ont)?;
-        *self.ontology_state.write().await = Some((ont.clone(), None));
+        self.cache.index_ontology_scoped(&scope, &ont)?;
+        self.ontology_state
+            .write()
+            .await
+            .insert(scope, (ont.clone(), None));
         Ok(ont)
     }
 
     async fn ontology_metric_safety(&self, model_id: &str, measure_name: &str) -> Option<MetricSafety> {
-        let ont = if self.ontology_path.is_some() {
-            self.current_ontology(false).await.ok()?
-        } else {
-            self.ontology_state.read().await.as_ref().map(|(o, _)| o.clone())?
-        };
+        let ont = self.cached_ontology().await?;
         ont.metrics
             .iter()
             .find(|m| {
@@ -203,11 +227,7 @@ impl RouterEngine {
         {
             return Some(m.name.clone());
         }
-        let ont = if self.ontology_path.is_some() {
-            self.current_ontology(false).await.ok()?
-        } else {
-            self.ontology_state.read().await.as_ref().map(|(o, _)| o.clone())?
-        };
+        let ont = self.cached_ontology().await?;
         let resolved = ontology::resolve_term(&ont, requested, Some("metric"));
         if resolved["ambiguous"].as_bool().unwrap_or(true) {
             return None;
@@ -265,16 +285,15 @@ impl RouterEngine {
             let _ = self.cache.upsert_model(&user_hash, &schema);
             schemas.push(schema);
         }
+        // Prune deleted or revoked models from this user's local catalog/FTS5/cache on live refresh
+        let active_ids: Vec<String> = schemas.iter().map(|s| s.model_id.clone()).collect();
+        let _ = self.cache.prune_missing_models(&user_hash, &active_ids, ws_filter);
         schemas.sort_by(|a, b| (&a.workspace_name, &a.model_name).cmp(&(&b.workspace_name, &b.model_name)));
         Ok(schemas)
     }
 
     async fn ontology_model_status(&self, model_id: &str) -> Option<String> {
-        let ont = if self.ontology_path.is_some() {
-            self.current_ontology(false).await.ok()?
-        } else {
-            self.ontology_state.read().await.as_ref().map(|(o, _)| o.clone())?
-        };
+        let ont = self.cached_ontology().await?;
         ont.models
             .iter()
             .find(|m| m.model_id.eq_ignore_ascii_case(model_id))
@@ -296,11 +315,7 @@ impl RouterEngine {
             .collect();
         if !partial.is_empty() {
             if partial.len() > 1 {
-                if let Some(ont) = if self.ontology_path.is_some() {
-                    self.current_ontology(false).await.ok()
-                } else {
-                    self.ontology_state.read().await.as_ref().map(|(o, _)| o.clone())
-                } {
+                if let Some(ont) = self.cached_ontology().await {
                     let rank = |mid: &str| -> u8 {
                         ont.models
                             .iter()
@@ -402,7 +417,7 @@ impl RouterEngine {
         };
         let ontology_matches = if overlay.is_some() {
             if let Some(q) = query_clean {
-                self.cache.search_ontology_fts(q, None, 15)?
+                self.cache.search_ontology_fts_scoped("shared", q, None, 15)?
             } else {
                 Vec::new()
             }
@@ -2012,8 +2027,12 @@ impl RouterEngine {
             .and_then(|p| ontology::load_ontology_file(p).ok());
         let models = self.ensure_catalog(refresh, None).await?;
         let (ont, gaps) = ontology::draft_from_models(&models, existing.as_ref());
-        self.cache.index_ontology(&ont)?;
-        *self.ontology_state.write().await = Some((ont.clone(), None));
+        let scope = self.ontology_scope_key().await?;
+        self.cache.index_ontology_scoped(&scope, &ont)?;
+        self.ontology_state
+            .write()
+            .await
+            .insert(scope, (ont.clone(), None));
         Ok(json!({
             "ontology": ont,
             "gaps": gaps,
@@ -2030,7 +2049,8 @@ impl RouterEngine {
     ) -> Result<Value> {
         let t0 = Instant::now();
         let ont = self.current_ontology(false).await?;
-        let matches = self.cache.search_ontology_fts(query, kind, limit)?;
+        let scope = self.ontology_scope_key().await?;
+        let matches = self.cache.search_ontology_fts_scoped(&scope, query, kind, limit)?;
         Ok(json!({
             "query": query,
             "kind": kind,
@@ -2054,11 +2074,7 @@ impl RouterEngine {
     /// Export a byte-for-byte compatible `g476.vector-spotlight.v1` JSON index for a live model.
     pub async fn export_spotlight(&self, model_name: &str) -> Result<Value> {
         let schema = self.resolve_model(model_name).await?;
-        let ont = if self.ontology_path.is_some() {
-            self.current_ontology(false).await.ok()
-        } else {
-            self.ontology_state.read().await.as_ref().map(|(o, _)| o.clone())
-        };
+        let ont = self.cached_ontology().await;
         Ok(vector::export_spotlight_json(&schema, ont.as_ref()))
     }
 

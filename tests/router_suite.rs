@@ -2644,6 +2644,130 @@ async fn full_24_check_suite_and_speed_bars() {
         "check 112: cached query preserves exact refresh_gen freshness receipt"
     );
 
+    // Check 113: Model refresh atomically evicts stale prior refresh_gen rows from query_cache and dim_cache
+    let hyg_cache = LocalCache::open_memory().unwrap();
+    let mut m_v1 = fin_schema.clone();
+    m_v1.refresh_gen = "gen-old".into();
+    hyg_cache.upsert_model("u-hyg", &m_v1).unwrap();
+    hyg_cache
+        .put_query_rows("u-hyg", &m_v1.model_id, "gen-old", "q1", &[serde_json::Map::new()])
+        .unwrap();
+    hyg_cache
+        .put_dim_profile("u-hyg", &m_v1.model_id, "gen-old", "DimRegion", "Region", &json!({"values": ["A"]}))
+        .unwrap();
+    assert!(
+        hyg_cache.get_query_rows("u-hyg", &m_v1.model_id, "gen-old", "q1").is_some(),
+        "check 113: gen-old cached before refresh"
+    );
+    let mut m_v2 = m_v1.clone();
+    m_v2.refresh_gen = "gen-new".into();
+    hyg_cache.upsert_model("u-hyg", &m_v2).unwrap();
+    assert!(
+        hyg_cache.get_query_rows("u-hyg", &m_v1.model_id, "gen-old", "q1").is_none(),
+        "check 113: stale gen-old query_cache evicted on refresh"
+    );
+    assert!(
+        hyg_cache
+            .get_dim_profile("u-hyg", &m_v1.model_id, "gen-old", "DimRegion", "Region")
+            .is_none(),
+        "check 113: stale gen-old dim_cache evicted on refresh"
+    );
+
+    // Check 114: prune_missing_models removes revoked/deleted models from models_meta, catalog_fts, and caches
+    let mut m_revoked = m_v2.clone();
+    m_revoked.model_id = "sm-revoked".into();
+    m_revoked.model_name = "RevokedPayroll_SM".into();
+    m_revoked.workspace_id = "ws-a".into();
+    m_revoked.workspace_name = "Workspace A".into();
+    hyg_cache.upsert_model("u-hyg", &m_revoked).unwrap();
+    let mut m_other_ws = m_v2.clone();
+    m_other_ws.model_id = "sm-other-ws".into();
+    m_other_ws.model_name = "OtherWS_SM".into();
+    m_other_ws.workspace_id = "ws-b".into();
+    m_other_ws.workspace_name = "Workspace B".into();
+    hyg_cache.upsert_model("u-hyg", &m_other_ws).unwrap();
+    let pruned_cnt = hyg_cache
+        .prune_missing_models("u-hyg", &[], Some("Workspace A"))
+        .unwrap();
+    assert_eq!(pruned_cnt, 1, "check 114: pruned exactly 1 revoked model in Workspace A");
+    let remaining_names: Vec<String> = hyg_cache
+        .load_models("u-hyg")
+        .unwrap()
+        .into_iter()
+        .map(|m| m.model_name)
+        .collect();
+    assert!(
+        !remaining_names.contains(&"RevokedPayroll_SM".to_string()),
+        "check 114: RevokedPayroll_SM purged from models_meta"
+    );
+    assert!(
+        remaining_names.contains(&"OtherWS_SM".to_string()),
+        "check 114: unscoped Workspace B model preserved during Workspace A refresh"
+    );
+    assert!(
+        hyg_cache.search_fts("u-hyg", "RevokedPayroll", 10).unwrap().is_empty(),
+        "check 114: RevokedPayroll_SM purged from catalog_fts"
+    );
+
+    // Check 115: Per-user OBO auto-drafted ontology_fts strictly isolates User A vs User B (0 metadata leaks!)
+    let (ont_a, _) = draft_from_models(&[m_revoked.clone()], None);
+    let (ont_b, _) = draft_from_models(&[m_other_ws.clone()], None);
+    hyg_cache.index_ontology_scoped("user-a-hash", &ont_a).unwrap();
+    hyg_cache.index_ontology_scoped("user-b-hash", &ont_b).unwrap();
+    let hits_a = hyg_cache
+        .search_ontology_fts_scoped("user-a-hash", "RevokedPayroll", None, 10)
+        .unwrap();
+    let hits_b = hyg_cache
+        .search_ontology_fts_scoped("user-b-hash", "RevokedPayroll", None, 10)
+        .unwrap();
+    assert!(!hits_a.is_empty(), "check 115: User A sees own auto-drafted model");
+    assert!(hits_b.is_empty(), "check 115: User B sees 0 hits from User A's auto-drafted ontology");
+
+    // Check 116: FTS5 stopword stripping ignores noisy "what is the" and avoids false matches on "is_*" columns
+    let mut stop_model = m_v2.clone();
+    stop_model.model_id = "sm-stop".into();
+    stop_model.columns.push(ColumnMeta {
+        table: "Audit".into(),
+        name: "IsArchivedFlag".into(),
+        data_type: "Boolean".into(),
+        description: String::new(),
+        is_hidden: false,
+        is_key: false,
+    });
+    hyg_cache.upsert_model("u-stop", &stop_model).unwrap();
+    let stop_hits = hyg_cache
+        .search_fts("u-stop", "what is the annual cost", 10)
+        .unwrap();
+    assert!(
+        stop_hits.iter().any(|h| h.object_name == "Total Annual Cost"),
+        "check 116: stopword-filtered FTS5 finds Total Annual Cost"
+    );
+    assert!(
+        !stop_hits.iter().any(|h| h.object_name == "IsArchivedFlag"),
+        "check 116: stopword 'is' no longer pulls unrelated IsArchivedFlag column"
+    );
+
+    // Check 117: Legacy on-disk SQLite cache (ontology_fts without scope_key) upgrades seamlessly on open
+    let legacy_db_path = ont_dir.join("legacy_cache.db");
+    {
+        let raw_conn = rusqlite::Connection::open(&legacy_db_path).unwrap();
+        raw_conn
+            .execute_batch(
+                "CREATE VIRTUAL TABLE ontology_fts USING fts5(kind, obj_id UNINDEXED, name, state UNINDEXED, model_ids UNINDEXED, synonyms, description);",
+            )
+            .unwrap();
+    }
+    let upgraded_cache = LocalCache::open(&legacy_db_path).unwrap();
+    upgraded_cache.index_ontology_scoped("u-upg", &ont_b).unwrap();
+    assert!(
+        !upgraded_cache
+            .search_ontology_fts_scoped("u-upg", "OtherWS", None, 5)
+            .unwrap()
+            .is_empty(),
+        "check 117: legacy ontology_fts upgraded seamlessly to scoped schema"
+    );
+    let _ = std::fs::remove_file(&legacy_db_path);
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -2652,8 +2776,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 112,
-            "suite_total": 112,
+            "suite_passed": 117,
+            "suite_total": 117,
             "vector_spotlight_ms": warm_vec_ms,
             "scale_1500_field_ms": scale_1500_ms,
             "discover_p50_ms": discover_ms,

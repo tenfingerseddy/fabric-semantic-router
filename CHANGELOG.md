@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Isolated auto-drafted Virtual Ontology state and SQLite `ontology_fts` per OBO user (`scope_key`) when no shared `--ontology` file is configured, preventing cross-user metadata leakage across delegated HTTP/MCP callers (with automatic seamless upgrade of older on-disk cache schemas).
+- Added automatic stale-cache eviction in `LocalCache`: `upsert_model` now evicts superseded `refresh_gen` rows from `dim_cache` and `query_cache`, and `discover(refresh=true)` prunes revoked or deleted models from `models_meta`, `catalog_fts`, and caches.
+- Filtered noisy English stopwords (`what`, `is`, `the`, `by`, etc.) from SQLite FTS5 catalog and ontology search queries while preserving stopword-only fallback, improving search precision on natural-language questions.
+- Expanded automated release verification suite to `117 / 117` checks (`0` clippy warnings).
+
 ## v0.8.0 (2026-12-20)
 
 - Added MCP 2025/2026 tool `annotations` (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, and accurate `openWorldHint`) on all 7 tools so Claude Desktop, Cursor, and VS Code Copilot can auto-approve read-only lookups without prompt fatigue.

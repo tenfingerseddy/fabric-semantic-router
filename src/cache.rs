@@ -84,8 +84,25 @@ impl LocalCache {
                 dax_hash TEXT NOT NULL,
                 rows_json TEXT NOT NULL,
                 PRIMARY KEY (user_hash, model_id, refresh_gen, dax_hash)
-             );
-             CREATE VIRTUAL TABLE IF NOT EXISTS ontology_fts USING fts5(
+             );",
+        )?;
+        // Upgrade older on-disk ontology_fts tables that predate per-user `scope_key` isolation
+        let has_scope_col = conn
+            .prepare("PRAGMA table_info(ontology_fts)")
+            .and_then(|mut s| {
+                let names: Vec<String> = s
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                Ok(names.iter().any(|n| n == "scope_key"))
+            })
+            .unwrap_or(false);
+        if !has_scope_col {
+            let _ = conn.execute("DROP TABLE IF EXISTS ontology_fts", []);
+        }
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS ontology_fts USING fts5(
+                scope_key UNINDEXED,
                 kind,
                 obj_id UNINDEXED,
                 name,
@@ -123,6 +140,15 @@ impl LocalCache {
         tx.execute(
             "DELETE FROM catalog_fts WHERE user_hash = ?1 AND model_id = ?2",
             params![user_hash, schema.model_id],
+        )?;
+        // Evict stale prior refresh_gen cache entries so local SQLite storage stays bounded across daily refreshes
+        tx.execute(
+            "DELETE FROM dim_cache WHERE user_hash = ?1 AND model_id = ?2 AND refresh_gen != ?3",
+            params![user_hash, schema.model_id, schema.refresh_gen],
+        )?;
+        tx.execute(
+            "DELETE FROM query_cache WHERE user_hash = ?1 AND model_id = ?2 AND refresh_gen != ?3",
+            params![user_hash, schema.model_id, schema.refresh_gen],
         )?;
         for t in &schema.tables {
             if t.is_hidden {
@@ -181,6 +207,61 @@ impl LocalCache {
         Ok(())
     }
 
+    /// Prune models that were deleted or revoked from `user_hash` during a live `discover(refresh=true)`.
+    /// When `ws_filter` is set, only prunes cached models inside matching workspaces.
+    pub fn prune_missing_models(
+        &self,
+        user_hash: &str,
+        active_model_ids: &[String],
+        ws_filter: Option<&str>,
+    ) -> Result<usize> {
+        let active: std::collections::HashSet<&str> = active_model_ids.iter().map(String::as_str).collect();
+        let ws_needle = ws_filter.map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
+        let mut conn = self.conn.lock().unwrap();
+        let existing: Vec<(String, String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT model_id, workspace_id, workspace_name FROM models_meta WHERE user_hash = ?1",
+            )?;
+            let rows = stmt.query_map(params![user_hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        let to_remove: Vec<String> = existing
+            .into_iter()
+            .filter(|(mid, wid, wname)| {
+                let in_scope = match &ws_needle {
+                    Some(n) => wid.to_lowercase() == *n || wname.to_lowercase().contains(n),
+                    None => true,
+                };
+                in_scope && !active.contains(mid.as_str())
+            })
+            .map(|(mid, _, _)| mid)
+            .collect();
+        if to_remove.is_empty() {
+            return Ok(0);
+        }
+        let tx = conn.transaction()?;
+        for mid in &to_remove {
+            tx.execute(
+                "DELETE FROM models_meta WHERE user_hash = ?1 AND model_id = ?2",
+                params![user_hash, mid],
+            )?;
+            tx.execute(
+                "DELETE FROM catalog_fts WHERE user_hash = ?1 AND model_id = ?2",
+                params![user_hash, mid],
+            )?;
+            tx.execute(
+                "DELETE FROM dim_cache WHERE user_hash = ?1 AND model_id = ?2",
+                params![user_hash, mid],
+            )?;
+            tx.execute(
+                "DELETE FROM query_cache WHERE user_hash = ?1 AND model_id = ?2",
+                params![user_hash, mid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(to_remove.len())
+    }
+
     pub fn load_models(&self, user_hash: &str) -> Result<Vec<ModelSchema>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -197,12 +278,9 @@ impl LocalCache {
     }
 
     /// Sub-millisecond full-text search across all indexed workspaces/models for this user.
+    /// Strips noisy English stopwords ("what", "is", "by") unless the query consists only of stopwords.
     pub fn search_fts(&self, user_hash: &str, query: &str, limit: usize) -> Result<Vec<FtsHit>> {
-        let terms: Vec<String> = query
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|t| !t.is_empty())
-            .map(|t| format!("\"{}\"*", t.replace('"', "")))
-            .collect();
+        let terms = fts_query_terms(query);
         if terms.is_empty() {
             return Ok(Vec::new());
         }
@@ -233,24 +311,35 @@ impl LocalCache {
         Ok(hits)
     }
 
-    /// Atomically index a Virtual Ontology into local SQLite FTS5 for < 2 ms search.
+    /// Atomically index a Virtual Ontology into local SQLite FTS5 for < 2 ms search (shared scope).
     pub fn index_ontology(&self, ont: &crate::ontology::VirtualOntology) -> Result<()> {
+        self.index_ontology_scoped("shared", ont)
+    }
+
+    /// Atomically index a Virtual Ontology into local SQLite FTS5 scoped by `scope_key`
+    /// (`"shared"` for `--ontology <file>` overlays; `user_hash` for per-user OBO auto-drafts).
+    pub fn index_ontology_scoped(
+        &self,
+        scope_key: &str,
+        ont: &crate::ontology::VirtualOntology,
+    ) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM ontology_fts", [])?;
+        tx.execute("DELETE FROM ontology_fts WHERE scope_key = ?1", params![scope_key])?;
         for m in &ont.models {
             let syns = format!("{} {}", m.workspace_name, m.domain);
             let desc = m.default_date_column.as_deref().unwrap_or("");
             tx.execute(
-                "INSERT INTO ontology_fts VALUES ('model', ?1, ?2, ?3, ?4, ?5, ?6)",
-                params![m.model_id, m.name, m.status, m.model_id, syns.trim(), desc],
+                "INSERT INTO ontology_fts VALUES (?1, 'model', ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![scope_key, m.model_id, m.name, m.status, m.model_id, syns.trim(), desc],
             )?;
         }
         for c in &ont.concepts {
             let mids: Vec<&str> = c.bindings.iter().map(|b| b.model_id.as_str()).collect();
             tx.execute(
-                "INSERT INTO ontology_fts VALUES ('concept', ?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO ontology_fts VALUES (?1, 'concept', ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
+                    scope_key,
                     c.id,
                     c.name,
                     c.state,
@@ -263,8 +352,9 @@ impl LocalCache {
         for m in &ont.metrics {
             let mids: Vec<&str> = m.bindings.iter().map(|b| b.model_id.as_str()).collect();
             tx.execute(
-                "INSERT INTO ontology_fts VALUES ('metric', ?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO ontology_fts VALUES (?1, 'metric', ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
+                    scope_key,
                     m.id,
                     m.name,
                     m.state,
@@ -279,26 +369,33 @@ impl LocalCache {
             let mids = format!("{},{}", l.from.model_id, l.to.model_id);
             let syns = format!("{} {}", l.concept_id, l.join_safety);
             tx.execute(
-                "INSERT INTO ontology_fts VALUES ('link', ?1, ?2, ?3, ?4, ?5, ?6)",
-                params![l.id, label, l.state, mids, syns, l.cardinality],
+                "INSERT INTO ontology_fts VALUES (?1, 'link', ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![scope_key, l.id, label, l.state, mids, syns, l.cardinality],
             )?;
         }
         tx.commit()?;
         Ok(())
     }
 
-    /// Sub-millisecond full-text search across the indexed Virtual Ontology (models, concepts, metrics, links).
+    /// Sub-millisecond full-text search across the shared indexed Virtual Ontology.
     pub fn search_ontology_fts(
         &self,
         query: &str,
         kind: Option<&str>,
         limit: usize,
     ) -> Result<Vec<Value>> {
-        let terms: Vec<String> = query
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|t| !t.is_empty())
-            .map(|t| format!("\"{}\"*", t.replace('"', "")))
-            .collect();
+        self.search_ontology_fts_scoped("shared", query, kind, limit)
+    }
+
+    /// Sub-millisecond full-text search across a scoped Virtual Ontology (`"shared"` or `user_hash`).
+    pub fn search_ontology_fts_scoped(
+        &self,
+        scope_key: &str,
+        query: &str,
+        kind: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Value>> {
+        let terms = fts_query_terms(query);
         let conn = self.conn.lock().unwrap();
         let mut out = Vec::new();
         let cap = limit.clamp(1, 100) as i64;
@@ -322,17 +419,17 @@ impl LocalCache {
             if let Some(k) = kind_clean {
                 let mut stmt = conn.prepare(
                     "SELECT kind, obj_id, name, state, model_ids, synonyms, description
-                     FROM ontology_fts WHERE kind = ?1 LIMIT ?2",
+                     FROM ontology_fts WHERE scope_key = ?1 AND kind = ?2 LIMIT ?3",
                 )?;
-                for r in stmt.query_map(params![k, cap], row_to_val)? {
+                for r in stmt.query_map(params![scope_key, k, cap], row_to_val)? {
                     out.push(r?);
                 }
             } else {
                 let mut stmt = conn.prepare(
                     "SELECT kind, obj_id, name, state, model_ids, synonyms, description
-                     FROM ontology_fts LIMIT ?1",
+                     FROM ontology_fts WHERE scope_key = ?1 LIMIT ?2",
                 )?;
-                for r in stmt.query_map(params![cap], row_to_val)? {
+                for r in stmt.query_map(params![scope_key, cap], row_to_val)? {
                     out.push(r?);
                 }
             }
@@ -344,22 +441,22 @@ impl LocalCache {
             let mut stmt = conn.prepare(
                 "SELECT kind, obj_id, name, state, model_ids, synonyms, description
                  FROM ontology_fts
-                 WHERE ontology_fts MATCH ?1 AND kind = ?2
+                 WHERE scope_key = ?1 AND ontology_fts MATCH ?2 AND kind = ?3
                  ORDER BY rank
-                 LIMIT ?3",
+                 LIMIT ?4",
             )?;
-            for r in stmt.query_map(params![fts_expr, k, cap], row_to_val)? {
+            for r in stmt.query_map(params![scope_key, fts_expr, k, cap], row_to_val)? {
                 out.push(r?);
             }
         } else {
             let mut stmt = conn.prepare(
                 "SELECT kind, obj_id, name, state, model_ids, synonyms, description
                  FROM ontology_fts
-                 WHERE ontology_fts MATCH ?1
+                 WHERE scope_key = ?1 AND ontology_fts MATCH ?2
                  ORDER BY rank
-                 LIMIT ?2",
+                 LIMIT ?3",
             )?;
-            for r in stmt.query_map(params![fts_expr, cap], row_to_val)? {
+            for r in stmt.query_map(params![scope_key, fts_expr, cap], row_to_val)? {
                 out.push(r?);
             }
         }
@@ -502,5 +599,34 @@ pub fn shared_cache(path: Option<&Path>) -> Result<Arc<LocalCache>> {
     match path {
         Some(p) => Ok(Arc::new(LocalCache::open(p)?)),
         None => Ok(Arc::new(LocalCache::open(&default_cache_path())?)),
+    }
+}
+
+const FTS_STOPWORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "by", "did", "do", "for", "from", "get", "give",
+    "how", "in", "is", "it", "me", "of", "on", "or", "our", "per", "show", "the", "to", "vs",
+    "was", "we", "what", "whats", "when", "where", "which", "who", "with",
+];
+
+/// Extract FTS5 prefix terms while stripping noisy English stopwords ("what", "is", "by"),
+/// falling back to raw terms only when the entire query consists of stopwords.
+fn fts_query_terms(query: &str) -> Vec<String> {
+    let raw: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.replace('"', ""))
+        .collect();
+    let filtered: Vec<String> = raw
+        .iter()
+        .filter(|t| {
+            let low = t.to_lowercase();
+            FTS_STOPWORDS.binary_search(&low.as_str()).is_err()
+        })
+        .map(|t| format!("\"{t}\"*"))
+        .collect();
+    if !filtered.is_empty() {
+        filtered
+    } else {
+        raw.into_iter().map(|t| format!("\"{t}\"*")).collect()
     }
 }
