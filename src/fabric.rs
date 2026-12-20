@@ -128,8 +128,9 @@ impl FabricClient {
         }
     }
 
-    /// Execute a Fabric/Power BI HTTP request with bounded retry on transient 429/502/503/504,
-    /// honoring `Retry-After` (capped cleanly) so capacity throttling does not break agent bursts.
+    /// Execute a Fabric/Power BI HTTP request with bounded retry on transient 429/502/503/504
+    /// and transient connect/timeout errors, honoring `Retry-After` (capped cleanly) so capacity
+    /// throttling or brief network blips do not break agent bursts.
     async fn send_with_retry<F>(&self, mut make_req: F) -> Result<reqwest::Response>
     where
         F: FnMut() -> reqwest::RequestBuilder,
@@ -137,7 +138,15 @@ impl FabricClient {
         const MAX_ATTEMPTS: usize = 3;
         let mut last_resp = None;
         for attempt in 0..MAX_ATTEMPTS {
-            let resp = make_req().send().await?;
+            let resp = match make_req().send().await {
+                Ok(r) => r,
+                Err(e) if (e.is_timeout() || e.is_connect()) && attempt + 1 < MAX_ATTEMPTS => {
+                    let wait_ms = if attempt == 0 { 60 } else { 180 };
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
             let code = resp.status().as_u16();
             let retryable = matches!(code, 429 | 502 | 503 | 504);
             if !retryable || attempt + 1 == MAX_ATTEMPTS {
@@ -235,7 +244,10 @@ impl FabricClient {
             "{}/groups/{}/datasets/{}/refreshes?$top=1",
             self.pbi_base, ws_id, model_id
         );
-        let Ok(resp) = self.http.get(&url).bearer_auth(&tok).send().await else {
+        let Ok(resp) = self
+            .send_with_retry(|| self.http.get(&url).bearer_auth(&tok))
+            .await
+        else {
             return "live".to_string();
         };
         if !resp.status().is_success() {
@@ -296,26 +308,13 @@ impl FabricClient {
             .cloned()
             .unwrap_or_default();
 
-        // Normalize bracketed Power BI column names "Table[Col]" -> "Col" (keep unique when colliding)
+        // Normalize bracketed Power BI column names "Table[Col]" -> "Col", keeping BOTH keys
+        // qualified symmetrically whenever two tables share the same short column name (e.g. Customer[Name] + Product[Name]).
         let mut out = Vec::with_capacity(raw_rows.len());
         for r in raw_rows {
-            let Some(obj) = r.as_object() else {
-                continue;
-            };
-            let mut clean = Map::with_capacity(obj.len());
-            for (k, v) in obj {
-                let short = if let Some(idx) = k.find('[') {
-                    k[idx + 1..].trim_end_matches(']').to_string()
-                } else {
-                    k.clone()
-                };
-                if clean.contains_key(&short) {
-                    clean.insert(k.clone(), v.clone());
-                } else {
-                    clean.insert(short, v.clone());
-                }
+            if let Some(obj) = r.as_object() {
+                out.push(normalize_dax_row(obj));
             }
-            out.push(clean);
         }
         Ok(out)
     }
@@ -358,7 +357,8 @@ impl FabricClient {
             })
             .collect();
 
-        let measures: Vec<MeasureMeta> = m_res?
+        let measures: Vec<MeasureMeta> = m_res
+            .unwrap_or_default()
             .into_iter()
             .filter_map(|r| {
                 let table = str_field(&r, &["Table"])?;
@@ -426,13 +426,57 @@ fn str_field(row: &Map<String, Value>, keys: &[&str]) -> Option<String> {
     None
 }
 
-fn next_continuation_url(v: &Value, base_url: &str) -> Option<String> {
+/// Normalize bracketed Power BI column keys (`Table[Col]` -> `Col`) while preserving
+/// symmetric qualified keys whenever two columns in the same row share a short name.
+pub fn normalize_dax_row(obj: &Map<String, Value>) -> Map<String, Value> {
+    let mut short_counts: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(obj.len());
+    for k in obj.keys() {
+        let short = short_key(k);
+        *short_counts.entry(short).or_insert(0) += 1;
+    }
+    let mut clean = Map::with_capacity(obj.len());
+    for (k, v) in obj {
+        let short = short_key(k);
+        let out_key = if short_counts.get(short).copied().unwrap_or(0) > 1 {
+            k.clone()
+        } else {
+            short.to_string()
+        };
+        clean.insert(out_key, v.clone());
+    }
+    clean
+}
+
+fn short_key(k: &str) -> &str {
+    if let Some(idx) = k.find('[') {
+        k[idx + 1..].trim_end_matches(']')
+    } else {
+        k
+    }
+}
+
+fn percent_encode_query_value(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for b in input.bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn next_continuation_url(v: &Value, base_url: &str) -> Option<String> {
     if let Some(uri) = v["continuationUri"].as_str().filter(|s| !s.trim().is_empty()) {
         return Some(uri.to_string());
     }
     if let Some(tok) = v["continuationToken"].as_str().filter(|s| !s.trim().is_empty()) {
         let sep = if base_url.contains('?') { '&' } else { '?' };
-        return Some(format!("{base_url}{sep}continuationToken={tok}"));
+        let encoded = percent_encode_query_value(tok);
+        return Some(format!("{base_url}{sep}continuationToken={encoded}"));
     }
     None
 }

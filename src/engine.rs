@@ -12,6 +12,7 @@ use crate::ontology::{self, MetricSafety, VirtualOntology};
 use crate::vector;
 use anyhow::{anyhow, bail, Result};
 use futures::future::join_all;
+use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
@@ -271,17 +272,26 @@ impl RouterEngine {
             })
             .collect();
 
-        // Fetch model lists across all matching workspaces in parallel
-        let list_futs = workspaces.iter().map(|w| self.fabric.list_semantic_models(w));
+        // Fetch model lists across matching workspaces with bounded concurrency (max 8 in-flight)
         let mut model_refs = Vec::new();
-        for ms in join_all(list_futs).await.into_iter().flatten() {
+        let ws_results: Vec<_> = stream::iter(workspaces)
+            .map(|w| async move { self.fabric.list_semantic_models(&w).await })
+            .buffer_unordered(8)
+            .collect()
+            .await;
+        for ms in ws_results.into_iter().flatten() {
             model_refs.extend(ms);
         }
 
-        // Fetch live INFO.VIEW.* schemas in parallel across all discovered models
-        let schema_futs = model_refs.iter().map(|m| self.fabric.fetch_model_schema(m));
+        // Fetch live INFO.VIEW.* schemas with bounded concurrency (max 8 models in-flight)
+        // so 50+ model enterprise tenants stay fast without triggering Power BI HTTP 429 storms
+        let schema_results: Vec<_> = stream::iter(model_refs)
+            .map(|m| async move { self.fabric.fetch_model_schema(&m).await })
+            .buffer_unordered(8)
+            .collect()
+            .await;
         let mut schemas = Vec::new();
-        for schema in join_all(schema_futs).await.into_iter().flatten() {
+        for schema in schema_results.into_iter().flatten() {
             let _ = self.cache.upsert_model(&user_hash, &schema);
             schemas.push(schema);
         }

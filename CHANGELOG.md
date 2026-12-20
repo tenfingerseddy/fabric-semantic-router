@@ -1,11 +1,14 @@
 # Changelog
 
-## Unreleased
+## v0.9.0 (2026-12-21)
 
+- Percent-encoded Fabric REST `continuationToken` values (`+`, `/`, `=`, `&`) in pagination URLs so 100+ workspace/model tenants never fail Page 2+ with HTTP 400.
+- Fixed asymmetric row key collisions in `normalize_dax_row`: when two tables in one query share a short column name (`Customer[Name]` + `Product[Name]`), BOTH keys now stay cleanly qualified while unique columns still shorten.
+- Hardened live Fabric discovery for large enterprise tenants: bounded workspace/model fetch concurrency (`buffer_unordered(8)`), added `send_with_retry` (`429/502/503/504` + transient connect/timeout retry) on `get_refresh_generation` and all REST calls, and made `fetch_model_schema` gracefully discover pure-table models even when `INFO.VIEW.MEASURES()` returns restricted/empty.
 - Isolated auto-drafted Virtual Ontology state and SQLite `ontology_fts` per OBO user (`scope_key`) when no shared `--ontology` file is configured, preventing cross-user metadata leakage across delegated HTTP/MCP callers (with automatic seamless upgrade of older on-disk cache schemas).
 - Added automatic stale-cache eviction in `LocalCache`: `upsert_model` now evicts superseded `refresh_gen` rows from `dim_cache` and `query_cache`, and `discover(refresh=true)` prunes revoked or deleted models from `models_meta`, `catalog_fts`, and caches.
 - Filtered noisy English stopwords (`what`, `is`, `the`, `by`, etc.) from SQLite FTS5 catalog and ontology search queries while preserving stopword-only fallback, improving search precision on natural-language questions.
-- Expanded automated release verification suite to `117 / 117` checks (`0` clippy warnings).
+- Expanded automated release verification suite to `122 / 122` checks (`0` clippy warnings).
 
 ## v0.8.0 (2026-12-20)
 

@@ -17,7 +17,10 @@ use fabric_semantic_router::{
         is_non_additive, validate_readonly_dax, FilterSpec,
     },
     engine::{bfs_chain_ids, CrossModelFilter, RouterEngine, SingleQuerySpec},
-    fabric::{extract_pbi_error_message, ColumnMeta, FabricClient, MeasureMeta, ModelSchema, TableMeta},
+    fabric::{
+        extract_pbi_error_message, next_continuation_url, normalize_dax_row, ColumnMeta,
+        FabricClient, MeasureMeta, ModelSchema, SemanticModelRef, TableMeta, Workspace,
+    },
     http::build_router,
     mcp::handle_rpc,
     ontology::{
@@ -2768,6 +2771,139 @@ async fn full_24_check_suite_and_speed_bars() {
     );
     let _ = std::fs::remove_file(&legacy_db_path);
 
+    // Check 118: next_continuation_url percent-encodes base64 continuationToken (+, /, =, &) cleanly
+    let cont_url = next_continuation_url(
+        &json!({ "continuationToken": "abc+def/ghi=j&k" }),
+        "https://api.fabric.microsoft.com/v1/workspaces",
+    )
+    .unwrap();
+    assert_eq!(
+        cont_url,
+        "https://api.fabric.microsoft.com/v1/workspaces?continuationToken=abc%2Bdef%2Fghi%3Dj%26k",
+        "check 118: continuationToken percent-encoded cleanly"
+    );
+
+    // Check 119: normalize_dax_row preserves BOTH colliding column keys symmetrically while shortening unique keys
+    let raw_row = json!({
+        "Customer[Name]": "Alice",
+        "Product[Name]": "Road Bike",
+        "DimRegion[Region]": "North",
+        "[Net Sales]": 4200
+    });
+    let norm = normalize_dax_row(raw_row.as_object().unwrap());
+    assert_eq!(norm.get("Customer[Name]"), Some(&json!("Alice")), "check 119: Customer[Name] kept qualified");
+    assert_eq!(norm.get("Product[Name]"), Some(&json!("Road Bike")), "check 119: Product[Name] kept qualified");
+    assert!(norm.get("Name").is_none(), "check 119: ambiguous short key 'Name' not emitted");
+    assert_eq!(norm.get("Region"), Some(&json!("North")), "check 119: non-colliding Region shortened");
+    assert_eq!(norm.get("Net Sales"), Some(&json!(4200)), "check 119: measure shortened");
+
+    // Checks 120-122: get_refresh_generation 429 retry, graceful pure-table model discovery (when MEASURES fails),
+    // and live percent-encoded continuationToken pagination over HTTP
+    let ref_hits = Arc::new(AtomicUsize::new(0));
+    let ref_hits_srv = ref_hits.clone();
+    let hard_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hard_addr = hard_listener.local_addr().unwrap();
+    let hard_base = format!("http://{hard_addr}");
+    let hard_app = Router::new()
+        .route(
+            "/v1/workspaces/:ws/semanticModels",
+            get(
+                |axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                    if q.get("continuationToken").map(String::as_str) == Some("tok+2/a=") {
+                        Json(json!({ "value": [{ "id": "m-p2", "displayName": "Page2Model" }] }))
+                    } else {
+                        Json(json!({
+                            "value": [{ "id": "m-p1", "displayName": "Page1Model" }],
+                            "continuationToken": "tok+2/a="
+                        }))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v1.0/myorg/groups/:ws/datasets/:ds/refreshes",
+            get(move || {
+                let hits = ref_hits_srv.clone();
+                async move {
+                    if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return (
+                            axum::http::StatusCode::TOO_MANY_REQUESTS,
+                            [(axum::http::header::RETRY_AFTER, "0")],
+                            Json(json!({ "error": "throttled" })),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        [(axum::http::header::RETRY_AFTER, "0")],
+                        Json(json!({ "value": [{ "endTime": "2026-12-21T00:00:00Z" }] })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1.0/myorg/groups/:ws/datasets/:ds/executeQueries",
+            post(|Json(body): Json<Value>| async move {
+                let q = body["queries"][0]["query"].as_str().unwrap_or("");
+                if q.contains("INFO.VIEW.MEASURES()") {
+                    return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": { "message": "measures restricted" } })),
+                    );
+                }
+                let rows = if q.contains("INFO.VIEW.TABLES()") {
+                    vec![json!({ "[Name]": "PureTable", "[IsHidden]": false })]
+                } else if q.contains("INFO.VIEW.COLUMNS()") {
+                    vec![json!({ "[Table]": "PureTable", "[Name]": "Code", "[DataType]": "String", "[IsHidden]": false, "[IsKey]": true })]
+                } else {
+                    vec![]
+                };
+                (
+                    axum::http::StatusCode::OK,
+                    Json(json!({ "results": [{ "tables": [{ "rows": rows }] }] })),
+                )
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(hard_listener, hard_app).await.unwrap();
+    });
+    let hard_client = FabricClient::with_bases(
+        http.clone(),
+        AuthProvider::with_static_token(http.clone(), "tok-hard", "hard@contoso.com"),
+        &format!("{hard_base}/v1"),
+        &format!("{hard_base}/v1.0/myorg"),
+    );
+    let rgen = hard_client.get_refresh_generation("ws-h", "ds-h").await;
+    assert_eq!(
+        rgen, "2026-12-21T00:00:00Z",
+        "check 120: get_refresh_generation retries HTTP 429 and returns real endTime"
+    );
+    assert_eq!(ref_hits.load(Ordering::SeqCst), 2, "check 120: retried once after 429");
+
+    let pure_schema = hard_client
+        .fetch_model_schema(&SemanticModelRef {
+            id: "ds-h".into(),
+            display_name: "PureTable_SM".into(),
+            workspace_id: "ws-h".into(),
+            workspace_name: "HardWS".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(pure_schema.tables.len(), 1, "check 121: pure-table model discovered even when INFO.VIEW.MEASURES fails");
+    assert_eq!(pure_schema.measures.len(), 0, "check 121: gracefully defaults to 0 measures");
+
+    let paged_models = hard_client
+        .list_semantic_models(&Workspace {
+            id: "ws-h".into(),
+            display_name: "HardWS".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        paged_models.len(),
+        2,
+        "check 122: special-char continuationToken 'tok+2/a=' paginated cleanly across 2 pages"
+    );
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -2776,8 +2912,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 117,
-            "suite_total": 117,
+            "suite_passed": 122,
+            "suite_total": 122,
             "vector_spotlight_ms": warm_vec_ms,
             "scale_1500_field_ms": scale_1500_ms,
             "discover_p50_ms": discover_ms,
