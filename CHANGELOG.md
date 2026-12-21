@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.3.0 (2026-12-22)
+
+- Added zero-config, ontology-governed automatic model routing when `model` is omitted in `query`, `query_batch`, and `explain` (across MCP, HTTP sidecar, and Rust library): resolves business terms and synonyms (`"opex"` -> `Finance_SM`) by preferring certified metric bindings, then certified models, then unique schema/catalog matches, and returns a transparent `routed_model_via` receipt.
+- Refuses to guess silently on uncertified KPI conflicts (when two equal-governance models both define the same measure like `Net Revenue`), returning an actionable ambiguity error naming the competing models with `0` wasted Fabric HTTP calls until a steward certifies one canonical model or metric.
+- Pre-resolves omitted `model` fields before same-grain DAX fusion in `query_batch`, so multiple model-less queries targeting the same certified model at the same grain fuse into 1 single Fabric HTTP call.
+- Strictly enforces per-user OBO and workspace catalog isolation during auto-routing so callers are never routed to models outside their accessible workspaces, and updated MCP `explain` schema so `model` is optional.
+- Expanded automated release verification suite to `150 / 150` checks (`0` clippy warnings).
+
 ## v1.2.0 (2026-12-21)
 
 - Upgraded `cross_model_filter` in `query` to auto-resolve omitted `table`, `key_column`, `target_column`, and `parent_column` directly from verified `safe_treatas` Open Fabric Ontology links (preferring `certified` links, actively blocking `steward_only` unsafe joins with `0` wasted Fabric HTTP calls) or live shared keys, returning a transparent `bridged_via` receipt.

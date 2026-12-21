@@ -45,6 +45,7 @@ fn default_max_hops() -> usize {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SingleQuerySpec {
+    #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub dax: Option<String>,
@@ -457,6 +458,226 @@ impl RouterEngine {
             .iter()
             .find(|m| m.model_id.eq_ignore_ascii_case(model_id))
             .map(|m| m.status.clone())
+    }
+
+    /// Auto-route an omitted `model` for structured `query` or `explain` calls using
+    /// the caller's live accessible catalog (RLS-safe) and Virtual Ontology governance
+    /// (certified metric binding > certified model > ontology auto > unique schema/catalog match).
+    /// Refuses to guess silently when multiple models tie at the top governance tier.
+    async fn resolve_model_for_measures(
+        &self,
+        measures: &[String],
+        group_by: &[String],
+        filters: &[FilterSpec],
+    ) -> Result<(ModelSchema, String)> {
+        if measures.is_empty() {
+            bail!("At least one measure is required when 'model' is omitted.");
+        }
+        let models = self.ensure_catalog(false, None).await?;
+        if models.is_empty() {
+            bail!("No accessible Fabric Semantic Models found.");
+        }
+        let ont = self.cached_ontology().await;
+
+        struct MetricHint {
+            state: String,
+            owner_model_id: Option<String>,
+            bindings: Vec<(String, String, String)>, // (model_id, measure, role)
+        }
+        let hints: Vec<Option<MetricHint>> = measures
+            .iter()
+            .map(|req| {
+                let o = ont.as_ref()?;
+                let r = ontology::resolve_term(o, req, Some("metric"));
+                if r["ambiguous"].as_bool().unwrap_or(true) {
+                    return None;
+                }
+                let res = r.get("resolved").filter(|v| v.is_object())?;
+                let state = res["state"].as_str().unwrap_or("").to_string();
+                let owner_model_id = res["ownerModelId"].as_str().map(ToString::to_string);
+                let bindings = res["bindings"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|b| {
+                        Some((
+                            b["modelId"].as_str()?.to_string(),
+                            b["measure"].as_str()?.to_string(),
+                            b["role"].as_str().unwrap_or("").to_string(),
+                        ))
+                    })
+                    .collect();
+                Some(MetricHint {
+                    state,
+                    owner_model_id,
+                    bindings,
+                })
+            })
+            .collect();
+
+        let model_status_rank = |model_id: &str| -> u8 {
+            ont.as_ref()
+                .and_then(|o| o.models.iter().find(|om| om.model_id.eq_ignore_ascii_case(model_id)))
+                .map(|om| match om.status.as_str() {
+                    "certified" => 0,
+                    "promoted" => 1,
+                    "working" => 2,
+                    "deprecated" => 3,
+                    _ => 2,
+                })
+                .unwrap_or(2)
+        };
+
+        struct Candidate<'a> {
+            col_mismatch: usize,
+            metric_tier_sum: usize,
+            model_tier: u8,
+            all_cert_metric: bool,
+            all_ont_auto: bool,
+            schema: &'a ModelSchema,
+        }
+
+        let mut candidates: Vec<Candidate<'_>> = Vec::new();
+        for m in &models {
+            let mut metric_tier_sum = 0usize;
+            let mut all_cert_metric = true;
+            let mut all_ont_auto = true;
+            let mut matched_all = true;
+
+            for (req, hint_opt) in measures.iter().zip(hints.iter()) {
+                let mut best_for_req: Option<usize> = None;
+                if let Some(hint) = hint_opt {
+                    for (b_mid, b_mea, b_role) in &hint.bindings {
+                        if b_mid.eq_ignore_ascii_case(&m.model_id)
+                            && m.measures.iter().any(|mm| mm.name.eq_ignore_ascii_case(b_mea))
+                        {
+                            let tier = if hint.state == "certified"
+                                && (b_role.eq_ignore_ascii_case("canonical")
+                                    || hint
+                                        .owner_model_id
+                                        .as_deref()
+                                        .map(|oid| oid.eq_ignore_ascii_case(&m.model_id))
+                                        .unwrap_or(false))
+                            {
+                                0
+                            } else if hint.state == "certified" {
+                                1
+                            } else {
+                                2
+                            };
+                            best_for_req = Some(best_for_req.map_or(tier, |prev| prev.min(tier)));
+                        }
+                    }
+                }
+                if best_for_req.is_none()
+                    && m.measures.iter().any(|mm| mm.name.eq_ignore_ascii_case(req.trim()))
+                {
+                    best_for_req = Some(3);
+                }
+                match best_for_req {
+                    Some(t) => {
+                        metric_tier_sum += t;
+                        if t != 0 {
+                            all_cert_metric = false;
+                        }
+                        if t > 2 {
+                            all_ont_auto = false;
+                        }
+                    }
+                    None => {
+                        matched_all = false;
+                        break;
+                    }
+                }
+            }
+            if !matched_all {
+                continue;
+            }
+
+            let mut col_mismatch = 0usize;
+            for col_spec in group_by
+                .iter()
+                .map(String::as_str)
+                .chain(filters.iter().map(|f| f.column.as_str()))
+            {
+                if let Ok((t, c)) = split_table_column(col_spec) {
+                    if resolve_schema_column(m, &t, &c).is_err() {
+                        col_mismatch += 1;
+                    }
+                }
+            }
+
+            candidates.push(Candidate {
+                col_mismatch,
+                metric_tier_sum,
+                model_tier: model_status_rank(&m.model_id),
+                all_cert_metric,
+                all_ont_auto,
+                schema: m,
+            });
+        }
+
+        if candidates.is_empty() {
+            let mut avail: Vec<&str> = Vec::new();
+            for m in &models {
+                for mm in &m.measures {
+                    if !mm.is_hidden && !avail.contains(&mm.name.as_str()) {
+                        avail.push(mm.name.as_str());
+                    }
+                }
+            }
+            bail!(
+                "{}",
+                format_not_found("Measure", &measures[0], "any accessible model", &avail)
+            );
+        }
+
+        candidates.sort_by(|a, b| {
+            (a.col_mismatch, a.metric_tier_sum, a.model_tier)
+                .cmp(&(b.col_mismatch, b.metric_tier_sum, b.model_tier))
+                .then((&a.schema.workspace_name, &a.schema.model_name).cmp(&(
+                    &b.schema.workspace_name,
+                    &b.schema.model_name,
+                )))
+        });
+
+        if candidates.len() > 1 {
+            let top = (
+                candidates[0].col_mismatch,
+                candidates[0].metric_tier_sum,
+                candidates[0].model_tier,
+            );
+            let second = (
+                candidates[1].col_mismatch,
+                candidates[1].metric_tier_sum,
+                candidates[1].model_tier,
+            );
+            if top == second {
+                let tied: Vec<&str> = candidates
+                    .iter()
+                    .take_while(|c| (c.col_mismatch, c.metric_tier_sum, c.model_tier) == top)
+                    .map(|c| c.schema.model_name.as_str())
+                    .collect();
+                bail!(
+                    "Ambiguous measure(s) [{}]: matches multiple models equally ({}). Specify 'model' or certify a canonical model or metric in the Virtual Ontology.",
+                    measures.join(", "),
+                    tied.join(", ")
+                );
+            }
+        }
+
+        let best = &candidates[0];
+        let via = if best.all_cert_metric {
+            "ontology:certified_metric"
+        } else if best.model_tier == 0 {
+            "ontology:certified_model"
+        } else if best.all_ont_auto {
+            "ontology:auto"
+        } else if candidates.len() > 1 && best.col_mismatch < candidates[1].col_mismatch {
+            "catalog:schema_match"
+        } else {
+            "catalog:unique"
+        };
+        Ok((best.schema.clone(), via.to_string()))
     }
 
     async fn resolve_model(&self, model_name: &str) -> Result<ModelSchema> {
@@ -927,7 +1148,7 @@ impl RouterEngine {
 
     /// Tool 3: `query` — execute 1 or many read-only DAX queries in parallel over warm HTTP/2
     /// with automatic same-grain DAX query fusion, in-flight dedupe, and refresh-keyed caching.
-    pub async fn query_batch(&self, specs: Vec<SingleQuerySpec>) -> Result<Value> {
+    pub async fn query_batch(&self, mut specs: Vec<SingleQuerySpec>) -> Result<Value> {
         let t0 = Instant::now();
         if specs.is_empty() {
             bail!("At least one query specification is required.");
@@ -940,7 +1161,25 @@ impl RouterEngine {
 
         let n = specs.len();
         if n == 1 {
-            return Ok(self.run_one_query(specs.into_iter().next().unwrap(), &conflicts).await);
+            return Ok(self
+                .run_one_query(specs.into_iter().next().unwrap(), &conflicts, None)
+                .await);
+        }
+
+        // Pre-resolve any omitted `model` names before fusion grouping so two model-less slots
+        // targeting the same certified/owning model at the same grain fuse into 1 Fabric HTTP call!
+        let mut routed_by_idx: std::collections::HashMap<usize, String> =
+            std::collections::HashMap::new();
+        for (idx, spec) in specs.iter_mut().enumerate() {
+            if spec.model.trim().is_empty() && spec.dax.is_none() && !spec.measures.is_empty() {
+                if let Ok((schema, via)) = self
+                    .resolve_model_for_measures(&spec.measures, &spec.group_by, &spec.filters)
+                    .await
+                {
+                    spec.model = schema.model_name;
+                    routed_by_idx.insert(idx, via);
+                }
+            }
         }
 
         // Group same-grain, non-TOPN structured queries on the same model so they fuse into 1 HTTP call
@@ -1013,8 +1252,10 @@ impl RouterEngine {
         }
 
         let conflicts_ref = &conflicts;
+        let routed_ref = &routed_by_idx;
         let single_futs = singles.into_iter().map(|(idx, spec)| async move {
-            (0usize, vec![(idx, self.run_one_query(spec, conflicts_ref).await)])
+            let via = routed_ref.get(&idx).cloned();
+            (0usize, vec![(idx, self.run_one_query(spec, conflicts_ref, via).await)])
         });
         let fused_futs = fused_groups.into_iter().map(|group| async move {
             let group_len = group.len();
@@ -1028,12 +1269,13 @@ impl RouterEngine {
                     }
                 }
             }
-            let base = self.run_one_query(merged, conflicts_ref).await;
+            let base = self.run_one_query(merged, conflicts_ref, None).await;
             // Safe partial-failure isolation: if a merged call fails (e.g. one slot had a typo),
             // re-run each slot individually in parallel so valid sibling queries still succeed!
             if !base["ok"].as_bool().unwrap_or(false) {
                 let fallback_futs = group.into_iter().map(|(idx, orig)| async move {
-                    (idx, self.run_one_query(orig, conflicts_ref).await)
+                    let via = routed_ref.get(&idx).cloned();
+                    (idx, self.run_one_query(orig, conflicts_ref, via).await)
                 });
                 return (0usize, join_all(fallback_futs).await);
             }
@@ -1086,6 +1328,9 @@ impl RouterEngine {
                     }
                     proj["fused"] = json!(true);
                     proj["fused_count"] = json!(group_len);
+                    if let Some(via) = routed_ref.get(&idx) {
+                        proj["routed_model_via"] = json!(via);
+                    }
                     (idx, proj)
                 })
                 .collect::<Vec<_>>();
@@ -1322,8 +1567,36 @@ impl RouterEngine {
         &self,
         mut spec: SingleQuerySpec,
         conflicts: &[crate::dax::KpiConflict],
+        mut routed_model_via: Option<String>,
     ) -> Value {
         let t0 = Instant::now();
+        if spec.model.trim().is_empty() {
+            if spec.dax.is_some() {
+                return json!({
+                    "ok": false,
+                    "model": "",
+                    "error": "Raw DAX queries require 'model' to be specified.",
+                    "elapsed_ms": elapsed_ms(t0),
+                });
+            }
+            match self
+                .resolve_model_for_measures(&spec.measures, &spec.group_by, &spec.filters)
+                .await
+            {
+                Ok((schema, via)) => {
+                    spec.model = schema.model_name;
+                    routed_model_via = Some(via);
+                }
+                Err(e) => {
+                    return json!({
+                        "ok": false,
+                        "model": "",
+                        "error": e.to_string(),
+                        "elapsed_ms": elapsed_ms(t0),
+                    });
+                }
+            }
+        }
         let mut bridged_from: Option<String> = None;
         let mut bridged_via: Option<String> = None;
         if let Some(cmf) = spec.cross_model_filter.clone() {
@@ -1358,6 +1631,9 @@ impl RouterEngine {
                         });
                         if let Some(bv) = bridged_via {
                             empty_resp["bridged_via"] = json!(bv);
+                        }
+                        if let Some(rv) = routed_model_via {
+                            empty_resp["routed_model_via"] = json!(rv);
                         }
                         return empty_resp;
                     }
@@ -1627,6 +1903,9 @@ impl RouterEngine {
             if let Some(bv) = bridged_via {
                 resp["bridged_via"] = json!(bv);
             }
+            if let Some(rv) = routed_model_via {
+                resp["routed_model_via"] = json!(rv);
+            }
             if !resolved_filters.is_empty() {
                 resp["resolved_filters"] = json!(resolved_filters);
             }
@@ -1695,6 +1974,9 @@ impl RouterEngine {
         if let Some(bv) = bridged_via {
             resp["bridged_via"] = json!(bv);
         }
+        if let Some(rv) = routed_model_via {
+            resp["routed_model_via"] = json!(rv);
+        }
         if !resolved_filters.is_empty() {
             resp["resolved_filters"] = json!(resolved_filters);
         }
@@ -1719,7 +2001,32 @@ impl RouterEngine {
         top_k: usize,
     ) -> Result<Value> {
         let t0 = Instant::now();
-        let schema = self.resolve_model(model_name).await?;
+        let (schema, routed_model_via) = if model_name.trim().is_empty() {
+            let group_slice: Vec<String> = decompose_by
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .into_iter()
+                .collect();
+            let mut all_f = filters.clone();
+            all_f.extend(compare_filters.iter().cloned());
+            let (s, via) = self
+                .resolve_model_for_measures(
+                    &[measure_name.to_string()],
+                    &group_slice,
+                    &all_f,
+                )
+                .await?;
+            (s, Some(via))
+        } else {
+            (self.resolve_model(model_name).await?, None)
+        };
+        let attach_route = |mut v: Value| -> Value {
+            if let Some(ref via) = routed_model_via {
+                v["routed_model_via"] = json!(via);
+            }
+            v
+        };
         let target_name = self
             .resolve_measure_name(&schema, measure_name)
             .await
@@ -1761,7 +2068,7 @@ impl RouterEngine {
             ..Default::default()
         };
         let (cell_res, prev_res_opt) = if compare_filters.is_empty() {
-            (self.run_one_query(cell_spec, &[]).await, None)
+            (self.run_one_query(cell_spec, &[], None).await, None)
         } else {
             let prev_spec = SingleQuerySpec {
                 model: schema.model_name.clone(),
@@ -1769,7 +2076,10 @@ impl RouterEngine {
                 filters: compare_filters.clone(),
                 ..Default::default()
             };
-            let (c, p) = tokio::join!(self.run_one_query(cell_spec, &[]), self.run_one_query(prev_spec, &[]));
+            let (c, p) = tokio::join!(
+                self.run_one_query(cell_spec, &[], None),
+                self.run_one_query(prev_spec, &[], None)
+            );
             (c, Some(p))
         };
         let cell_val = cell_res["rows"]
@@ -1830,12 +2140,12 @@ impl RouterEngine {
                         filters: reduced,
                         ..Default::default()
                     };
-                    async move { (drop_idx, self.run_one_query(spec, &[]).await) }
+                    async move { (drop_idx, self.run_one_query(spec, &[], None).await) }
                 });
                 let (base_res, loo_results) = if filters.len() >= 2 {
-                    tokio::join!(self.run_one_query(base_spec, &[]), join_all(loo_futs))
+                    tokio::join!(self.run_one_query(base_spec, &[], None), join_all(loo_futs))
                 } else {
-                    (self.run_one_query(base_spec, &[]).await, Vec::new())
+                    (self.run_one_query(base_spec, &[], None).await, Vec::new())
                 };
                 let base_val = first_cell_value(&base_res);
 
@@ -1909,7 +2219,7 @@ impl RouterEngine {
                 "status": "info",
                 "finding": "Query ran live under your Microsoft Entra identity, so Row-Level Security filters apply automatically."
             }));
-            return Ok(json!({
+            return Ok(attach_route(json!({
                 "model": schema.model_name,
                 "measure": measure.name,
                 "expression": measure.expression,
@@ -1918,7 +2228,7 @@ impl RouterEngine {
                 "culprit_filters": culprit_filters,
                 "blank_diagnosis": checks,
                 "elapsed_ms": elapsed_ms(t0),
-            }));
+            })));
         }
 
         // 3. Refuse misleading sum-of-parts breakdown on non-additive ratios/distinct counts (model OR ontology overlay)
@@ -1935,7 +2245,7 @@ impl RouterEngine {
         if overlay_semi_additive_time {
             if let Some(col) = canon_decompose.as_deref() {
                 if is_time_column(&schema, col) {
-                    return Ok(json!({
+                    return Ok(attach_route(json!({
                         "model": schema.model_name,
                         "measure": measure.name,
                         "expression": measure.expression,
@@ -1953,7 +2263,7 @@ impl RouterEngine {
                             )
                         },
                         "elapsed_ms": elapsed_ms(t0),
-                    }));
+                    })));
                 }
             }
         }
@@ -1989,7 +2299,7 @@ impl RouterEngine {
                     "delta": ((cur - prev) * 10000.0).round() / 10000.0,
                 });
             }
-            return Ok(out);
+            return Ok(attach_route(out));
         }
 
         // 4. Single-shot parallel top-driver fan-out across candidate dimensions!
@@ -2113,7 +2423,10 @@ impl RouterEngine {
                     ..Default::default()
                 };
                 async move {
-                    let (rc, rp) = tokio::join!(self.run_one_query(s_cur, &[]), self.run_one_query(s_prev, &[]));
+                    let (rc, rp) = tokio::join!(
+                        self.run_one_query(s_cur, &[], None),
+                        self.run_one_query(s_prev, &[], None)
+                    );
                     (dim.clone(), rc, rp)
                 }
             });
@@ -2187,7 +2500,7 @@ impl RouterEngine {
             }
             alternatives.retain(|d| d != &best_dim);
 
-            return Ok(json!({
+            return Ok(attach_route(json!({
                 "model": schema.model_name,
                 "measure": measure.name,
                 "expression": measure.expression,
@@ -2202,7 +2515,7 @@ impl RouterEngine {
                     "alternatives": alternatives,
                 },
                 "elapsed_ms": elapsed_ms(t0),
-            }));
+            })));
         }
 
         // 4b. Single-period parallel top-driver fan-out + mathematical sum-of-parts additivity check
@@ -2219,7 +2532,7 @@ impl RouterEngine {
                 max_rows: k,
                 dax: None,
             };
-            async move { (dim.clone(), self.run_one_query(spec, &[]).await) }
+            async move { (dim.clone(), self.run_one_query(spec, &[], None).await) }
         });
         let fan_results = join_all(fan_futs).await;
 
@@ -2262,7 +2575,7 @@ impl RouterEngine {
                 && total_num.abs() > 1e-9
                 && ((signed_sum - total_num).abs() / total_num.abs()) > 0.05
             {
-                return Ok(json!({
+                return Ok(attach_route(json!({
                     "model": schema.model_name,
                     "measure": measure.name,
                     "expression": measure.expression,
@@ -2277,7 +2590,7 @@ impl RouterEngine {
                         )
                     },
                     "elapsed_ms": elapsed_ms(t0),
-                }));
+                })));
             }
             // Score: concentration in top-K with bonus for concise dimensions
             let coverage = if total_num.abs() > 1e-9 {
@@ -2295,7 +2608,7 @@ impl RouterEngine {
         }
         alternatives.retain(|d| d != &best_dim);
 
-        Ok(json!({
+        Ok(attach_route(json!({
             "model": schema.model_name,
             "measure": measure.name,
             "expression": measure.expression,
@@ -2307,7 +2620,7 @@ impl RouterEngine {
                 "alternatives": alternatives,
             },
             "elapsed_ms": elapsed_ms(t0),
-        }))
+        })))
     }
 
     /// Auto-draft a schema-valid Virtual Ontology + companion Gap Queue from live models,

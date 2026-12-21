@@ -3600,6 +3600,305 @@ async fn full_24_check_suite_and_speed_bars() {
         zc_cmf["bridged_via"]
     );
 
+    // Check 146: Model-less query with certified ontology synonym + minimal cross_model_filter
+    // auto-routes target model via ontology:certified_metric AND auto-bridges via safe_treatas link!
+    let mut cert_route_ont = b_reloaded.clone();
+    for m in &mut cert_route_ont.models {
+        if m.name == "Finance_SM" {
+            m.status = "certified".into();
+        } else {
+            m.status = "working".into();
+        }
+    }
+    for l in &mut cert_route_ont.links {
+        l.join_safety = "safe_treatas".into();
+        l.state = "certified".into();
+    }
+    if let Some(m) = cert_route_ont
+        .metrics
+        .iter_mut()
+        .find(|m| m.name == "Total Annual Cost")
+    {
+        m.state = "certified".into();
+        if !m.synonyms.iter().any(|s| s.eq_ignore_ascii_case("opex")) {
+            m.synonyms.push("opex".into());
+        }
+    }
+    let cert_route_file = ont_dir.join("cert_route_ont.v1.json");
+    std::fs::write(
+        &cert_route_file,
+        serde_json::to_string_pretty(&cert_route_ont).unwrap(),
+    )
+    .unwrap();
+    let eng_route = RouterEngine::new(
+        FabricClient::with_bases(
+            http.clone(),
+            AuthProvider::with_static_token(http.clone(), "tok-user-a", "alice@contoso.com"),
+            &format!("{base}/v1"),
+            &format!("{base}/v1.0/myorg"),
+        ),
+        Arc::new(LocalCache::open_memory().unwrap()),
+        None,
+    )
+    .with_ontology_path(Some(cert_route_file.clone()));
+    let auto_q = eng_route
+        .query_batch(vec![SingleQuerySpec {
+            model: String::new(),
+            measures: vec!["opex".into()],
+            cross_model_filter: Some(CrossModelFilter {
+                from_model: "Operations_SM".into(),
+                start_id: Some("A-01".into()),
+                max_hops: 3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(
+        auto_q["ok"], true,
+        "check 146: model-less query + minimal cross_model_filter succeeded (got: {auto_q})"
+    );
+    assert_eq!(
+        auto_q["model"], "Finance_SM",
+        "check 146: auto-routed 'opex' to Finance_SM"
+    );
+    assert_eq!(
+        auto_q["routed_model_via"], "ontology:certified_metric",
+        "check 146: routed_model_via reports ontology:certified_metric"
+    );
+    assert!(
+        auto_q["bridged_via"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ontology:certified:safe_treatas"),
+        "check 146: bridged_via cites certified safe_treatas link"
+    );
+
+    // Check 147: Model-less KPI conflict refuses to guess silently when uncertified (0 HTTP calls),
+    // while certified model governance resolves the same conflict deterministically to Finance_SM!
+    let _ = eng_zc.ensure_catalog(false, None).await.unwrap();
+    let calls_pre_ambig = state.query_calls.load(Ordering::SeqCst);
+    let ambig_q = eng_zc
+        .query_batch(vec![SingleQuerySpec {
+            model: String::new(),
+            measures: vec!["Net Revenue".into()],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(
+        ambig_q["ok"], false,
+        "check 147: uncertified KPI conflict refuses to guess silently"
+    );
+    let ambig_err = ambig_q["error"].as_str().unwrap_or("");
+    assert!(
+        ambig_err.contains("Ambiguous")
+            && ambig_err.contains("Finance_SM")
+            && ambig_err.contains("Sales_SM"),
+        "check 147: ambiguity error names both conflicting models (got: {ambig_err})"
+    );
+    assert_eq!(
+        state.query_calls.load(Ordering::SeqCst),
+        calls_pre_ambig,
+        "check 147: 0 wasted HTTP calls on ambiguous uncertified KPI"
+    );
+    let cert_conflict_q = eng_route
+        .query_batch(vec![SingleQuerySpec {
+            model: String::new(),
+            measures: vec!["Net Revenue".into()],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(
+        cert_conflict_q["ok"], true,
+        "check 147: certified model governance resolves Net Revenue deterministically (got: {cert_conflict_q})"
+    );
+    assert_eq!(
+        cert_conflict_q["model"], "Finance_SM",
+        "check 147: routes Net Revenue to certified Finance_SM"
+    );
+    assert_eq!(
+        cert_conflict_q["routed_model_via"], "ontology:certified_model",
+        "check 147: reports ontology:certified_model routing receipt"
+    );
+
+    // Check 148: Model-less query_batch auto-routes both slots to Finance_SM AND fuses same-grain into 1 HTTP call!
+    let calls_pre_mfuse = state.query_calls.load(Ordering::SeqCst);
+    let mfuse = eng_route
+        .query_batch(vec![
+            SingleQuerySpec {
+                model: String::new(),
+                measures: vec!["opex".into()],
+                group_by: vec!["DimRegion[Region]".into()],
+                filters: vec![FilterSpec {
+                    column: "AssetCost[Year]".into(),
+                    values: vec!["2025".into()],
+                    op: "is".into(),
+                }],
+                ..Default::default()
+            },
+            SingleQuerySpec {
+                model: String::new(),
+                measures: vec!["Net Revenue".into()],
+                group_by: vec!["DimRegion[Region]".into()],
+                filters: vec![FilterSpec {
+                    column: "AssetCost[Year]".into(),
+                    values: vec!["2025".into()],
+                    op: "is".into(),
+                }],
+                ..Default::default()
+            },
+        ])
+        .await
+        .unwrap();
+    let calls_post_mfuse = state.query_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        mfuse["fused_calls_saved"], 1,
+        "check 148: model-less same-grain batch fuses into 1 call (got: {mfuse})"
+    );
+    assert_eq!(
+        calls_post_mfuse - calls_pre_mfuse,
+        1,
+        "check 148: only 1 live Fabric HTTP call fired for both model-less slots"
+    );
+    assert_eq!(mfuse["results"][0]["model"], "Finance_SM", "check 148: slot 0 routed to Finance_SM");
+    assert_eq!(mfuse["results"][1]["model"], "Finance_SM", "check 148: slot 1 routed to Finance_SM");
+    assert_eq!(
+        mfuse["results"][0]["routed_model_via"], "ontology:certified_metric",
+        "check 148: slot 0 keeps routed_model_via receipt"
+    );
+    assert_eq!(
+        mfuse["results"][1]["routed_model_via"], "ontology:certified_model",
+        "check 148: slot 1 keeps routed_model_via receipt"
+    );
+
+    // Check 149: Model-less explain via MCP tools/call auto-routes both certified synonym and unique catalog measure
+    let listed_tools_v13 = handle_rpc(
+        &eng_route,
+        &json!({ "jsonrpc": "2.0", "id": 1490, "method": "tools/list" }),
+    )
+    .await
+    .unwrap();
+    let explain_tool = listed_tools_v13["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "explain")
+        .unwrap();
+    assert_eq!(
+        explain_tool["inputSchema"]["required"],
+        json!(["measure"]),
+        "check 149: MCP explain schema marks model as optional"
+    );
+    let mcp_exp_syn = handle_rpc(
+        &eng_route,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1491,
+            "method": "tools/call",
+            "params": {
+                "name": "explain",
+                "arguments": { "measure": "opex" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let exp_syn_sc = &mcp_exp_syn["result"]["structuredContent"];
+    assert_eq!(
+        exp_syn_sc["model"], "Finance_SM",
+        "check 149: MCP explain without model auto-routed 'opex' to Finance_SM (got: {exp_syn_sc})"
+    );
+    assert_eq!(
+        exp_syn_sc["routed_model_via"], "ontology:certified_metric",
+        "check 149: MCP explain cites ontology:certified_metric"
+    );
+    let exp_unique = eng_zc
+        .explain("", "Active Assets", vec![], vec![], None, 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        exp_unique["model"], "Operations_SM",
+        "check 149: zero-config explain without model auto-routes unique measure to Operations_SM"
+    );
+    assert_eq!(
+        exp_unique["routed_model_via"], "catalog:unique",
+        "check 149: zero-config explain cites catalog:unique"
+    );
+
+    // Check 150: Strict safety & workspace/OBO access isolation on model-less routing (raw DAX blocked,
+    // vector Did-you-mean on unknown measure, and scoped caller never routed to inaccessible certified model)
+    let calls_pre_150 = state.query_calls.load(Ordering::SeqCst);
+    let raw_nomodel = eng_route
+        .query_batch(vec![SingleQuerySpec {
+            model: String::new(),
+            dax: Some("EVALUATE ROW(\"x\", 1)".into()),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(raw_nomodel["ok"], false, "check 150: raw DAX without model rejected cleanly");
+    assert!(
+        raw_nomodel["error"].as_str().unwrap_or("").contains("require 'model'"),
+        "check 150: clear raw DAX model requirement error"
+    );
+    let typo_nomodel = eng_route
+        .query_batch(vec![SingleQuerySpec {
+            model: String::new(),
+            measures: vec!["Total Annul Cost".into()],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(typo_nomodel["ok"], false, "check 150: unknown measure without model rejected");
+    assert!(
+        typo_nomodel["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Did you mean: 'Total Annual Cost'"),
+        "check 150: model-less typo still returns vector Did-you-mean hint (got: {})",
+        typo_nomodel["error"]
+    );
+    assert_eq!(
+        state.query_calls.load(Ordering::SeqCst),
+        calls_pre_150,
+        "check 150: 0 wasted HTTP calls on invalid model-less queries"
+    );
+    // Scoped to Operations Prod only -> must NEVER auto-route to Finance_SM even though shared ontology certifies Finance_SM
+    let eng_ops_only = RouterEngine::new(
+        FabricClient::with_bases(
+            http.clone(),
+            AuthProvider::with_static_token(http.clone(), "tok-user-a", "alice@contoso.com"),
+            &format!("{base}/v1"),
+            &format!("{base}/v1.0/myorg"),
+        ),
+        Arc::new(LocalCache::open_memory().unwrap()),
+        Some("Operations Prod".into()),
+    )
+    .with_ontology_path(Some(cert_route_file.clone()));
+    let _ = eng_ops_only.ensure_catalog(false, None).await.unwrap();
+    let calls_pre_scope = state.query_calls.load(Ordering::SeqCst);
+    let scoped_blocked = eng_ops_only
+        .query_batch(vec![SingleQuerySpec {
+            model: String::new(),
+            measures: vec!["opex".into()],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(
+        scoped_blocked["ok"], false,
+        "check 150: caller scoped to Operations Prod cannot auto-route to inaccessible Finance_SM"
+    );
+    assert_eq!(
+        state.query_calls.load(Ordering::SeqCst),
+        calls_pre_scope,
+        "check 150: 0 Fabric HTTP calls made to inaccessible model"
+    );
+    let _ = std::fs::remove_file(&cert_route_file);
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -3608,8 +3907,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 145,
-            "suite_total": 145,
+            "suite_passed": 150,
+            "suite_total": 150,
             "vector_spotlight_ms": warm_vec_ms,
             "scale_1500_field_ms": scale_1500_ms,
             "discover_p50_ms": discover_ms,

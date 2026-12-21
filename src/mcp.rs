@@ -65,7 +65,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "query",
-            "description": "Run 1 or up to 12 parallel read-only queries (structured measures/group_by/filters/cross_model_filter OR raw EVALUATE DAX) with same-grain fusion, RLS, and ratio guards.",
+            "description": "Run 1 or up to 12 parallel read-only queries (structured measures/group_by/filters/cross_model_filter OR raw EVALUATE DAX) with same-grain fusion, RLS, and ratio guards. Omit 'model' on structured queries to auto-route via the Virtual Ontology or live catalog.",
             "annotations": readonly_annotations("Query Live Semantic Models", true),
             "inputSchema": {
                 "type": "object",
@@ -86,7 +86,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "explain",
-            "description": "Single-shot parallel top-drivers, YoY variance (compare_filters), non-additive refusal, and leave-one-out blank diagnosis.",
+            "description": "Single-shot parallel top-drivers, YoY variance (compare_filters), non-additive refusal, and leave-one-out blank diagnosis. Omit 'model' to auto-route via the Virtual Ontology or live catalog.",
             "annotations": readonly_annotations("Explain Metric Drivers & Variance", true),
             "inputSchema": {
                 "type": "object",
@@ -98,7 +98,7 @@ pub fn tool_definitions() -> Value {
                     "decompose_by": { "type": "string" },
                     "top_k": { "type": "integer", "default": 5 }
                 },
-                "required": ["model", "measure"]
+                "required": ["measure"]
             }
         },
         {
@@ -240,9 +240,7 @@ async fn dispatch_tool(engine: &RouterEngine, name: &str, args: Value) -> Result
             engine.query_batch(specs).await
         }
         "explain" => {
-            let model = args["model"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("missing 'model'"))?;
+            let model = args["model"].as_str().unwrap_or("");
             let measure = args["measure"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("missing 'measure'"))?;
