@@ -23,8 +23,11 @@ use std::time::{Instant, SystemTime};
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CrossModelFilter {
     pub from_model: String,
+    #[serde(default)]
     pub table: String,
+    #[serde(default)]
     pub key_column: String,
+    #[serde(default)]
     pub target_column: String,
     #[serde(default)]
     pub filters: Vec<FilterSpec>,
@@ -1108,14 +1111,134 @@ impl RouterEngine {
     }
 
     /// Resolve cross-model keys (with optional cyclic-safe multi-hop parent-chain BFS) into a TREATAS filter.
-    /// Pre-flight validates & canonicalizes table, key_column, parent_column, and source filters (0 wasted HTTP calls on typos).
-    async fn resolve_cross_model_filter(&self, cmf: &CrossModelFilter) -> Result<FilterSpec> {
+    /// Auto-resolves omitted `table`/`key_column`/`target_column` from verified `safe_treatas` ontology links
+    /// (blocking `steward_only` links) or live shared keys, and auto-detects `parent_column` when `start_id` is set.
+    async fn resolve_cross_model_filter(
+        &self,
+        cmf: &CrossModelFilter,
+        target_model: &str,
+    ) -> Result<(FilterSpec, Option<String>)> {
         let src = self.resolve_model(&cmf.from_model).await?;
+        let dst = self.resolve_model(target_model).await?;
         let user_hash = self.fabric.auth().user_hash().await?;
-        let (canon_table, canon_key) = resolve_schema_column(&src, &cmf.table, &cmf.key_column)?;
+
+        let mut table_in = cmf.table.trim().to_string();
+        let mut key_in = cmf.key_column.trim().to_string();
+        let mut target_in = cmf.target_column.trim().to_string();
+        let mut bridged_via: Option<String> = None;
+
+        if table_in.is_empty() || key_in.is_empty() || target_in.is_empty() {
+            let mut resolved_bridge: Option<(String, String, String, String)> = None;
+            if let Some(ont) = self.cached_ontology().await {
+                let mut safe_links: Vec<(&crate::ontology::OntologyLink, &crate::ontology::ColumnRef, &crate::ontology::ColumnRef)> =
+                    Vec::new();
+                let mut blocked_links: Vec<&crate::ontology::OntologyLink> = Vec::new();
+                for l in &ont.links {
+                    let pair = if l.from.model_id.eq_ignore_ascii_case(&src.model_id)
+                        && l.to.model_id.eq_ignore_ascii_case(&dst.model_id)
+                    {
+                        Some((&l.from, &l.to))
+                    } else if l.to.model_id.eq_ignore_ascii_case(&src.model_id)
+                        && l.from.model_id.eq_ignore_ascii_case(&dst.model_id)
+                    {
+                        Some((&l.to, &l.from))
+                    } else {
+                        None
+                    };
+                    if let Some((s_ref, d_ref)) = pair {
+                        if l.join_safety == "safe_treatas" {
+                            safe_links.push((l, s_ref, d_ref));
+                        } else {
+                            blocked_links.push(l);
+                        }
+                    }
+                }
+                if !safe_links.is_empty() {
+                    safe_links.sort_by(|a, b| {
+                        let rank = |st: &str| match st {
+                            "certified" => 0u8,
+                            "auto" => 1u8,
+                            _ => 2u8,
+                        };
+                        rank(&a.0.state).cmp(&rank(&b.0.state)).then_with(|| {
+                            b.0.verification
+                                .overlap_pct
+                                .partial_cmp(&a.0.verification.overlap_pct)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                    });
+                    let (best_link, s_ref, d_ref) = safe_links[0];
+                    resolved_bridge = Some((
+                        s_ref.table.clone(),
+                        s_ref.column.clone(),
+                        format!("{}[{}]", d_ref.table, d_ref.column),
+                        format!("ontology:{}:{}", best_link.state, best_link.join_safety),
+                    ));
+                } else if !blocked_links.is_empty() {
+                    bail!(
+                        "Blocked unsafe cross-model join between '{}' and '{}': ontology link '{}' is marked '{}' (cannot auto-bridge safely). Certify the link or provide explicit verified columns.",
+                        src.model_name,
+                        dst.model_name,
+                        blocked_links[0].id,
+                        blocked_links[0].join_safety
+                    );
+                }
+            }
+            if resolved_bridge.is_none() {
+                let shared = discover_shared_keys(&[src.clone(), dst.clone()]);
+                if let Some((shared_col, _)) = shared.into_iter().next() {
+                    let s_col = src
+                        .columns
+                        .iter()
+                        .find(|c| !c.is_hidden && c.name.eq_ignore_ascii_case(&shared_col));
+                    let d_col = dst
+                        .columns
+                        .iter()
+                        .find(|c| !c.is_hidden && c.name.eq_ignore_ascii_case(&shared_col));
+                    if let (Some(sc), Some(dc)) = (s_col, d_col) {
+                        resolved_bridge = Some((
+                            sc.table.clone(),
+                            sc.name.clone(),
+                            format!("{}[{}]", dc.table, dc.name),
+                            "auto_shared_key".to_string(),
+                        ));
+                    }
+                }
+            }
+            let Some((bt, bk, btarget, via)) = resolved_bridge else {
+                bail!(
+                    "No verified ontology link or shared key found between '{}' and '{}'. Specify table, key_column, and target_column explicitly.",
+                    src.model_name,
+                    dst.model_name
+                );
+            };
+            if table_in.is_empty() {
+                table_in = bt;
+            }
+            if key_in.is_empty() {
+                key_in = bk;
+            }
+            if target_in.is_empty() {
+                target_in = btarget;
+            }
+            bridged_via = Some(format!(
+                "{}:{}[{}] -> {}:{} ({via})",
+                src.model_name, table_in, key_in, dst.model_name, target_in
+            ));
+        }
+
+        let (canon_table, canon_key) = resolve_schema_column(&src, &table_in, &key_in)?;
         let canon_parent = if let Some(pcol) = cmf.parent_column.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let (_, cp) = resolve_schema_column(&src, &canon_table, pcol)?;
             Some(cp)
+        } else if cmf.start_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() {
+            discover_parent_chains(std::slice::from_ref(&src))
+                .into_iter()
+                .find(|pc| {
+                    pc.table.eq_ignore_ascii_case(&canon_table)
+                        && pc.key_column.eq_ignore_ascii_case(&canon_key)
+                })
+                .map(|pc| pc.parent_column)
         } else {
             None
         };
@@ -1185,11 +1308,14 @@ impl RouterEngine {
             set.into_iter().collect()
         };
 
-        Ok(FilterSpec {
-            column: cmf.target_column.clone(),
-            values: resolved,
-            op: "is".to_string(),
-        })
+        Ok((
+            FilterSpec {
+                column: target_in,
+                values: resolved,
+                op: "is".to_string(),
+            },
+            bridged_via,
+        ))
     }
 
     async fn run_one_query(
@@ -1199,10 +1325,12 @@ impl RouterEngine {
     ) -> Value {
         let t0 = Instant::now();
         let mut bridged_from: Option<String> = None;
+        let mut bridged_via: Option<String> = None;
         if let Some(cmf) = spec.cross_model_filter.clone() {
-            match self.resolve_cross_model_filter(&cmf).await {
-                Ok(fspec) => {
+            match self.resolve_cross_model_filter(&cmf, &spec.model).await {
+                Ok((fspec, via)) => {
                     bridged_from = Some(cmf.from_model.clone());
+                    bridged_via = via;
                     // Empty cross-model key intersection MUST return 0 rows instead of silently dropping the filter!
                     if fspec.values.is_empty() {
                         let target_name = self
@@ -1210,14 +1338,14 @@ impl RouterEngine {
                             .await
                             .map(|s| s.model_name)
                             .unwrap_or_else(|_| spec.model.clone());
-                        return json!({
+                        let mut empty_resp = json!({
                             "ok": true,
                             "blocked": false,
                             "model": target_name,
                             "bridged_from": bridged_from,
                             "statement": format!(
                                 "Cross-model filter from {} matched 0 keys for {}; returned 0 rows safely without querying unfiltered totals.",
-                                cmf.from_model, cmf.target_column
+                                cmf.from_model, fspec.column
                             ),
                             "cached": false,
                             "deduped": false,
@@ -1228,6 +1356,10 @@ impl RouterEngine {
                             "warnings": [],
                             "elapsed_ms": elapsed_ms(t0),
                         });
+                        if let Some(bv) = bridged_via {
+                            empty_resp["bridged_via"] = json!(bv);
+                        }
+                        return empty_resp;
                     }
                     spec.filters.push(fspec);
                 }
@@ -1492,6 +1624,9 @@ impl RouterEngine {
             if let Some(bf) = bridged_from {
                 resp["bridged_from"] = json!(bf);
             }
+            if let Some(bv) = bridged_via {
+                resp["bridged_via"] = json!(bv);
+            }
             if !resolved_filters.is_empty() {
                 resp["resolved_filters"] = json!(resolved_filters);
             }
@@ -1556,6 +1691,9 @@ impl RouterEngine {
         });
         if let Some(bf) = bridged_from {
             resp["bridged_from"] = json!(bf);
+        }
+        if let Some(bv) = bridged_via {
+            resp["bridged_via"] = json!(bv);
         }
         if !resolved_filters.is_empty() {
             resp["resolved_filters"] = json!(resolved_filters);

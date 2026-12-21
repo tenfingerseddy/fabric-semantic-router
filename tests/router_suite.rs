@@ -27,7 +27,8 @@ use open_fabric_ontology::{
     http::build_router,
     mcp::handle_rpc,
     onelake::{
-        assert_metadata_only, put_onelake_adls_json, OntologyPointer, OntologySource,
+        assert_metadata_only, publish_validated_ontology_file, put_onelake_adls_json,
+        OntologyPointer, OntologySource,
     },
     ontology::{
         classify_dual_axis_additivity, diff_ontologies, draft_from_models, export_ossie_yaml,
@@ -3411,6 +3412,194 @@ async fn full_24_check_suite_and_speed_bars() {
         "check 140: reports both breaking changes (got: {brk_list:?})"
     );
 
+    // Check 141: Minimal cross_model_filter (omitting table, key_column, target_column) auto-resolves
+    // verified safe_treatas link from the Open Fabric Ontology and executes cleanly!
+    let mut safe_link_ont = b_reloaded.clone();
+    for l in &mut safe_link_ont.links {
+        l.join_safety = "safe_treatas".into();
+        l.state = "certified".into();
+    }
+    let safe_link_file = ont_dir.join("safe_link_ont.v1.json");
+    std::fs::write(&safe_link_file, serde_json::to_string_pretty(&safe_link_ont).unwrap()).unwrap();
+    let eng_safe_link = RouterEngine::new(
+        FabricClient::with_bases(
+            http.clone(),
+            AuthProvider::with_static_token(http.clone(), "tok-user-a", "alice@contoso.com"),
+            &format!("{base}/v1"),
+            &format!("{base}/v1.0/myorg"),
+        ),
+        Arc::new(LocalCache::open_memory().unwrap()),
+        None,
+    )
+    .with_ontology_path(Some(safe_link_file.clone()));
+    let auto_cmf = eng_safe_link
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            cross_model_filter: Some(CrossModelFilter {
+                from_model: "Operations_SM".into(),
+                filters: vec![FilterSpec {
+                    column: "Asset[Region]".into(),
+                    values: vec!["Region-A".into()],
+                    op: "is".into(),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(auto_cmf["ok"], true, "check 141: minimal cross_model_filter auto-bridged cleanly (got: {auto_cmf})");
+    assert!(
+        auto_cmf["bridged_via"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ontology:certified:safe_treatas"),
+        "check 141: bridged_via receipt cites certified safe_treatas ontology link (got: {:?})",
+        auto_cmf["bridged_via"]
+    );
+
+    // Check 142: steward_only joinSafety guardrail blocks unsafe auto-bridged cross_model_filter (0 target HTTP calls!)
+    let mut unsafe_link_ont = b_reloaded.clone();
+    for l in &mut unsafe_link_ont.links {
+        l.join_safety = "steward_only".into();
+    }
+    let unsafe_link_file = ont_dir.join("unsafe_link_ont.v1.json");
+    std::fs::write(&unsafe_link_file, serde_json::to_string_pretty(&unsafe_link_ont).unwrap()).unwrap();
+    let eng_unsafe_link = RouterEngine::new(
+        FabricClient::with_bases(
+            http.clone(),
+            AuthProvider::with_static_token(http.clone(), "tok-user-a", "alice@contoso.com"),
+            &format!("{base}/v1"),
+            &format!("{base}/v1.0/myorg"),
+        ),
+        Arc::new(LocalCache::open_memory().unwrap()),
+        None,
+    )
+    .with_ontology_path(Some(unsafe_link_file.clone()));
+    let _ = eng_unsafe_link.ensure_catalog(false, None).await.unwrap();
+    let calls_pre_unsafe = state.query_calls.load(Ordering::SeqCst);
+    let blocked_cmf = eng_unsafe_link
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            cross_model_filter: Some(CrossModelFilter {
+                from_model: "Operations_SM".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(blocked_cmf["ok"], false, "check 142: steward_only link blocked from auto-bridging");
+    assert!(
+        blocked_cmf["error"].as_str().unwrap_or("").contains("steward_only"),
+        "check 142: actionable steward_only error (got: {})",
+        blocked_cmf["error"]
+    );
+    assert_eq!(
+        state.query_calls.load(Ordering::SeqCst),
+        calls_pre_unsafe,
+        "check 142: 0 wasted HTTP calls on blocked steward_only cross-model link"
+    );
+
+    // Check 143: Minimal hierarchy chain cross_model_filter (only from_model + start_id) auto-resolves
+    // both the shared key AND ParentAssetId parent chain!
+    let auto_chain = eng_safe_link
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            cross_model_filter: Some(CrossModelFilter {
+                from_model: "Operations_SM".into(),
+                start_id: Some("A-01".into()),
+                max_hops: 3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(auto_chain["ok"], true, "check 143: minimal chain cross_model_filter succeeded");
+    assert!(
+        auto_chain["row_count"].as_u64().unwrap_or(0) >= 1,
+        "check 143: auto-resolved ParentAssetId hierarchy chain returned live rows"
+    );
+
+    // Check 144: GitOps publish_validated_ontology_file rejects invalid JSON before touching OneLake,
+    // and atomically publishes a valid reviewed ontology file with previous_version chaining
+    let bad_gitops_file = ont_dir.join("bad_gitops.v1.json");
+    std::fs::write(&bad_gitops_file, serde_json::to_string_pretty(&broken_ont).unwrap()).unwrap();
+    let gitops_auth = AuthProvider::with_static_token(http.clone(), "tok-user-a", "alice@contoso.com");
+    let bad_pub = publish_validated_ontology_file(
+        &http,
+        &gitops_auth,
+        &bad_gitops_file,
+        &adls_base,
+        "ci-bot",
+    )
+    .await;
+    assert!(
+        bad_pub.is_err() && bad_pub.unwrap_err().to_string().contains("Refused to publish invalid ontology"),
+        "check 144: GitOps publish refuses invalid ontology before writing to OneLake"
+    );
+    let mut good_gitops = safe_link_ont.clone();
+    good_gitops.version = "v-gitops-reviewed-1".into();
+    let good_gitops_file = ont_dir.join("good_gitops.v1.json");
+    std::fs::write(&good_gitops_file, serde_json::to_string_pretty(&good_gitops).unwrap()).unwrap();
+    let good_pub = publish_validated_ontology_file(
+        &http,
+        &gitops_auth,
+        &good_gitops_file,
+        &adls_base,
+        "ci-bot",
+    )
+    .await
+    .unwrap();
+    assert_eq!(good_pub["ok"], true, "check 144: valid GitOps ontology published to OneLake");
+    assert_eq!(
+        good_pub["version"], "v-gitops-reviewed-1",
+        "check 144: published exact reviewed GitOps version"
+    );
+    let _ = std::fs::remove_file(&safe_link_file);
+    let _ = std::fs::remove_file(&unsafe_link_file);
+    let _ = std::fs::remove_file(&bad_gitops_file);
+    let _ = std::fs::remove_file(&good_gitops_file);
+
+    // Check 145: Zero-config minimal cross_model_filter (fresh engine with no ontology drafted) auto-bridges via live shared key
+    let eng_zc = RouterEngine::new(
+        FabricClient::with_bases(
+            http.clone(),
+            AuthProvider::with_static_token(http.clone(), "tok-user-a", "alice@contoso.com"),
+            &format!("{base}/v1"),
+            &format!("{base}/v1.0/myorg"),
+        ),
+        Arc::new(LocalCache::open_memory().unwrap()),
+        None,
+    );
+    let zc_cmf = eng_zc
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            cross_model_filter: Some(CrossModelFilter {
+                from_model: "Operations_SM".into(),
+                start_id: Some("A-01".into()),
+                max_hops: 3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(zc_cmf["ok"], true, "check 145: zero-config minimal cross_model_filter ok");
+    assert!(
+        zc_cmf["bridged_via"]
+            .as_str()
+            .unwrap_or("")
+            .contains("auto_shared_key"),
+        "check 145: zero-config auto-bridge reports auto_shared_key (got: {:?})",
+        zc_cmf["bridged_via"]
+    );
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -3419,8 +3608,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 140,
-            "suite_total": 140,
+            "suite_passed": 145,
+            "suite_total": 145,
             "vector_spotlight_ms": warm_vec_ms,
             "scale_1500_field_ms": scale_1500_ms,
             "discover_p50_ms": discover_ms,

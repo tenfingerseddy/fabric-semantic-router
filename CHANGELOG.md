@@ -1,10 +1,12 @@
 # Changelog
 
-## Unreleased
+## v1.2.0 (2026-12-21)
 
+- Upgraded `cross_model_filter` in `query` to auto-resolve omitted `table`, `key_column`, `target_column`, and `parent_column` directly from verified `safe_treatas` Open Fabric Ontology links (preferring `certified` links, actively blocking `steward_only` unsafe joins with `0` wasted Fabric HTTP calls) or live shared keys, returning a transparent `bridged_via` receipt.
+- Added GitOps `publish <file.json> <onelake://...>` CLI command (`publish_validated_ontology_file`): enforces `assert_metadata_only` + full `validate_ontology` checks BEFORE touching OneLake, then atomically publishes the reviewed snapshot with `If-Match` concurrency and audit logging.
 - Added deterministic `validate <source>` and `diff <old> <new> [--fail-on-breaking]` CLI subcommands (plus library APIs `validate_ontology` and `diff_ontologies`) supporting local JSON files, shared OneLake `v1` stores, and HTTPS URLs for zero-config CI/PR gating.
 - Enforced `assert_metadata_only` inside `load_ontology_file` so local ontology overlays block forbidden raw data fields (`rawDax`, `rows`, `cells`, `sampleValues`, `distinctValues`) identically to OneLake and HTTPS overlays.
-- Expanded automated release verification suite to `140 / 140` checks (`0` clippy warnings).
+- Expanded automated release verification suite to `145 / 145` checks (`0` clippy warnings).
 
 ## v1.1.0 (2026-12-21)
 

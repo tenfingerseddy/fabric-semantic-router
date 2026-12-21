@@ -705,6 +705,36 @@ pub async fn load_ontology_from_source(
     }
 }
 
+/// GitOps publisher: load a local reviewed `ontology.v1.json`, enforce `assert_metadata_only`
+/// and full `validate_ontology` structural/enum checks BEFORE touching OneLake, then atomically
+/// publish it into `<target>` (`Files/ontology/v1/`) with `If-Match` concurrency and audit logging.
+pub async fn publish_validated_ontology_file(
+    http: &Client,
+    auth: &AuthProvider,
+    local_path: &std::path::Path,
+    target: &str,
+    actor: &str,
+) -> Result<Value> {
+    let src = OntologySource::parse(target)?;
+    let base_url = match src {
+        OntologySource::OneLakeBase { base_url } => base_url,
+        other => bail!(
+            "Publish target must be a OneLake base folder (e.g. onelake://<Workspace>/<Lakehouse>.Lakehouse/Files/ontology/v1), got '{}'",
+            other.display_label()
+        ),
+    };
+    let ont = crate::ontology::load_ontology_file(local_path)?;
+    let report = crate::ontology::validate_ontology(&ont);
+    if !report.ok {
+        bail!(
+            "Refused to publish invalid ontology '{}': {}",
+            local_path.display(),
+            report.errors.join("; ")
+        );
+    }
+    publish_onelake_v1(http, auth, &base_url, &ont, None, actor).await
+}
+
 fn is_onelake_url(url: &str) -> bool {
     let lower = url.to_lowercase();
     lower.contains(".dfs.fabric.microsoft.com/") || lower.contains(".onelake.fabric.microsoft.com/")

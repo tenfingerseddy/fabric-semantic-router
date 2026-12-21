@@ -6,7 +6,9 @@ use open_fabric_ontology::engine::{RouterEngine, SingleQuerySpec};
 use open_fabric_ontology::fabric::FabricClient;
 use open_fabric_ontology::http::serve_http;
 use open_fabric_ontology::mcp::serve_stdio;
-use open_fabric_ontology::onelake::{load_ontology_from_source, OntologySource};
+use open_fabric_ontology::onelake::{
+    load_ontology_from_source, publish_validated_ontology_file, OntologySource,
+};
 use open_fabric_ontology::ontology;
 use std::path::PathBuf;
 
@@ -119,6 +121,13 @@ enum Cmd {
         #[arg(long)]
         fail_on_breaking: bool,
     },
+    /// Validate a reviewed local ontology JSON file and atomically publish it to a shared OneLake store (GitOps CI).
+    Publish {
+        /// Local reviewed `ontology.v1.json` file path.
+        file: PathBuf,
+        /// Target OneLake base URI (e.g. `onelake://<Workspace>/<Lakehouse>.Lakehouse/Files/ontology/v1`).
+        target: String,
+    },
 }
 
 #[tokio::main]
@@ -138,6 +147,18 @@ async fn main() -> Result<()> {
         if !report.ok {
             bail!("Ontology validation failed with {} error(s)", report.errors.len());
         }
+        return Ok(());
+    }
+    if let Some(Cmd::Publish { file, target }) = &cli.cmd {
+        let receipt = publish_validated_ontology_file(
+            &http,
+            &auth,
+            file,
+            target,
+            "open-fabric-ontology-ci",
+        )
+        .await?;
+        println!("{}", serde_json::to_string_pretty(&receipt)?);
         return Ok(());
     }
     if let Some(Cmd::Diff {
@@ -283,6 +304,7 @@ async fn main() -> Result<()> {
         }
         Some(Cmd::Login { .. })
         | Some(Cmd::Validate { .. })
-        | Some(Cmd::Diff { .. }) => unreachable!(),
+        | Some(Cmd::Diff { .. })
+        | Some(Cmd::Publish { .. }) => unreachable!(),
     }
 }
