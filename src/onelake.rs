@@ -705,15 +705,27 @@ pub async fn load_ontology_from_source(
     }
 }
 
-/// GitOps publisher: load a local reviewed `ontology.v1.json`, enforce `assert_metadata_only`
-/// and full `validate_ontology` structural/enum checks BEFORE touching OneLake, then atomically
-/// publish it into `<target>` (`Files/ontology/v1/`) with `If-Match` concurrency and audit logging.
+/// GitOps publisher: load a local reviewed `ontology.v1.json`, enforce `assert_metadata_only`,
+/// full `validate_ontology` structural/enum checks, and `locked` item protection against the
+/// currently published OneLake snapshot BEFORE touching OneLake, then atomically publish with
+/// `If-Match` concurrency, audit logging, and a verifiable `plan_sha256` receipt.
 pub async fn publish_validated_ontology_file(
     http: &Client,
     auth: &AuthProvider,
     local_path: &std::path::Path,
     target: &str,
     actor: &str,
+) -> Result<Value> {
+    publish_validated_ontology_file_with_options(http, auth, local_path, target, actor, false).await
+}
+
+pub async fn publish_validated_ontology_file_with_options(
+    http: &Client,
+    auth: &AuthProvider,
+    local_path: &std::path::Path,
+    target: &str,
+    actor: &str,
+    force_locked: bool,
 ) -> Result<Value> {
     let src = OntologySource::parse(target)?;
     let base_url = match src {
@@ -732,7 +744,41 @@ pub async fn publish_validated_ontology_file(
             report.errors.join("; ")
         );
     }
-    publish_onelake_v1(http, auth, &base_url, &ont, None, actor).await
+
+    let plan_opt = match read_onelake_v1(http, auth, &base_url, None, None)
+        .await
+        .ok()
+        .flatten()
+    {
+        Some(RemoteOntologyRead::Loaded { ontology: cur, .. }) => {
+            let plan = crate::ontology::plan_ontology_change(&cur, &ont);
+            let locked_v = plan["locked_violations"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if !force_locked && !locked_v.is_empty() {
+                bail!(
+                    "Refused to publish: {} locked item(s) modified or removed: {}. Pass --force-locked to override.",
+                    locked_v.len(),
+                    locked_v.join("; ")
+                );
+            }
+            Some(plan)
+        }
+        _ => None,
+    };
+
+    let mut receipt = publish_onelake_v1(http, auth, &base_url, &ont, None, actor).await?;
+    if let Some(plan) = plan_opt {
+        receipt["plan_risk_score"] = plan["risk_score"].clone();
+        receipt["plan_risk_level"] = plan["risk_level"].clone();
+        receipt["plan_sha256"] = plan["plan_sha256"].clone();
+    }
+    Ok(receipt)
 }
 
 fn is_onelake_url(url: &str) -> bool {

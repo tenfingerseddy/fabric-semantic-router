@@ -27,12 +27,14 @@ use open_fabric_ontology::{
     http::build_router,
     mcp::handle_rpc,
     onelake::{
-        assert_metadata_only, publish_validated_ontology_file, put_onelake_adls_json,
-        OntologyPointer, OntologySource,
+        assert_metadata_only, publish_validated_ontology_file,
+        publish_validated_ontology_file_with_options, put_onelake_adls_json, OntologyPointer,
+        OntologySource,
     },
     ontology::{
         classify_dual_axis_additivity, diff_ontologies, draft_from_models, export_ossie_yaml,
-        load_ontology_file, validate_ontology, verify_link_overlap, VirtualOntology,
+        load_ontology_file, plan_ontology_change, validate_ontology, verify_link_overlap,
+        VirtualOntology,
     },
     vector::{
         best_vector_value_match, compile_model_spotlight, decode_vector_b64, encode_field,
@@ -3899,6 +3901,188 @@ async fn full_24_check_suite_and_speed_bars() {
     );
     let _ = std::fs::remove_file(&cert_route_file);
 
+    // Check 151: Additive Terraform-style plan_ontology_change reports low risk, safe_to_apply=true,
+    // 0 locked violations, and a deterministic 64-hex SHA-256 plan receipt!
+    let mut plan_base = b_reloaded.clone();
+    plan_base.version = "v-plan-base".into();
+    for m in &mut plan_base.models {
+        if m.name == "Finance_SM" {
+            m.status = "certified".into();
+        }
+    }
+    for l in &mut plan_base.links {
+        l.join_safety = "safe_treatas".into();
+        l.state = "certified".into();
+    }
+    if let Some(m) = plan_base
+        .metrics
+        .iter_mut()
+        .find(|m| m.name == "Total Annual Cost")
+    {
+        m.state = "certified".into();
+        if !m.synonyms.iter().any(|s| s == "opex") {
+            m.synonyms.push("opex".into());
+        }
+    }
+    let mut plan_additive = plan_base.clone();
+    plan_additive.version = "v-plan-add".into();
+    if let Some(m) = plan_additive
+        .metrics
+        .iter_mut()
+        .find(|m| m.name == "Active Assets")
+    {
+        m.synonyms.push("live_assets".into());
+    }
+    let add_plan = plan_ontology_change(&plan_base, &plan_additive);
+    let add_plan_2 = plan_ontology_change(&plan_base, &plan_additive);
+    assert_eq!(add_plan["safe_to_apply"], true, "check 151: additive plan is safe_to_apply");
+    assert_eq!(add_plan["risk_level"], "low", "check 151: additive plan scores low risk (got: {add_plan})");
+    assert!(add_plan["risk_score"].as_u64().unwrap_or(99) <= 24, "check 151: risk_score <= 24");
+    assert_eq!(add_plan["summary"]["locked_violation_count"], 0, "check 151: 0 locked violations");
+    let sha1 = add_plan["plan_sha256"].as_str().unwrap_or("");
+    let sha2 = add_plan_2["plan_sha256"].as_str().unwrap_or("");
+    assert_eq!(sha1.len(), 64, "check 151: plan_sha256 is 64-hex SHA-256");
+    assert_eq!(sha1, sha2, "check 151: plan_sha256 is 100% deterministic");
+
+    // Check 152: Breaking change plan computes full cascading blast_radius (affected models, metrics,
+    // synonyms, links), flags safe_treatas downgrade, sets safe_to_apply=false, and raises risk_score >= 50!
+    let mut plan_break = plan_base.clone();
+    plan_break.version = "v-plan-break".into();
+    for m in &mut plan_break.models {
+        if m.name == "Finance_SM" {
+            m.status = "deprecated".into();
+        }
+    }
+    for l in &mut plan_break.links {
+        l.join_safety = "steward_only".into();
+    }
+    let brk_plan = plan_ontology_change(&plan_base, &plan_break);
+    assert_eq!(brk_plan["safe_to_apply"], false, "check 152: breaking plan sets safe_to_apply=false");
+    assert_eq!(brk_plan["has_breaking_changes"], true, "check 152: breaking plan flags has_breaking_changes");
+    assert!(
+        brk_plan["risk_score"].as_u64().unwrap_or(0) >= 50,
+        "check 152: breaking plan raises risk_score >= 50 (got: {})",
+        brk_plan["risk_score"]
+    );
+    let br_syns: Vec<&str> = brk_plan["blast_radius"]["affected_synonyms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        br_syns.contains(&"opex"),
+        "check 152: blast_radius cascades deprecated Finance_SM to affected synonym 'opex' (got: {br_syns:?})"
+    );
+    assert!(
+        !brk_plan["blast_radius"]["affected_links"].as_array().unwrap().is_empty(),
+        "check 152: blast_radius lists affected cross-model links"
+    );
+
+    // Check 153: locked: true items are preserved verbatim by draft_from_models even when state is auto!
+    let mut locked_seed = plan_base.clone();
+    if let Some(m) = locked_seed
+        .metrics
+        .iter_mut()
+        .find(|m| m.name == "Active Assets")
+    {
+        m.state = "auto".into();
+        m.locked = true;
+        m.synonyms = vec!["protected_asset_kpi".into()];
+    }
+    let live_models_153 = eng_a.ensure_catalog(false, None).await.unwrap();
+    let (redrafted_153, _) = draft_from_models(&live_models_153, Some(&locked_seed));
+    let kept_locked = redrafted_153
+        .metrics
+        .iter()
+        .find(|m| m.name == "Active Assets")
+        .unwrap();
+    assert!(kept_locked.locked, "check 153: draft_from_models preserves locked=true");
+    assert!(
+        kept_locked.synonyms.iter().any(|s| s == "protected_asset_kpi"),
+        "check 153: draft_from_models preserves locked auto metric synonyms verbatim"
+    );
+
+    // Check 154: Modifying or removing a locked item triggers locked_violations and critical risk (>= 75)!
+    let mut locked_ont = plan_base.clone();
+    locked_ont.version = "v-locked-1".into();
+    if let Some(m) = locked_ont
+        .metrics
+        .iter_mut()
+        .find(|m| m.name == "Total Annual Cost")
+    {
+        m.locked = true;
+    }
+    let mut tamper_locked = locked_ont.clone();
+    tamper_locked.version = "v-locked-2".into();
+    if let Some(m) = tamper_locked
+        .metrics
+        .iter_mut()
+        .find(|m| m.name == "Total Annual Cost")
+    {
+        m.synonyms.push("unauthorized_edit".into());
+    }
+    let lock_plan = plan_ontology_change(&locked_ont, &tamper_locked);
+    assert_eq!(lock_plan["safe_to_apply"], false, "check 154: locked edit sets safe_to_apply=false");
+    assert_eq!(lock_plan["risk_level"], "critical", "check 154: locked edit jumps to critical risk");
+    assert!(lock_plan["risk_score"].as_u64().unwrap_or(0) >= 75, "check 154: risk_score >= 75");
+    assert_eq!(
+        lock_plan["summary"]["locked_violation_count"], 1,
+        "check 154: reports 1 locked_violation (got: {})",
+        lock_plan["locked_violations"]
+    );
+
+    // Check 155: GitOps publish_validated_ontology_file refuses to overwrite a locked item on OneLake,
+    // succeeds with force_locked=true, and returns plan_risk_score + plan_risk_level + plan_sha256!
+    let locked_file = ont_dir.join("locked_live.v1.json");
+    let tamper_file = ont_dir.join("locked_tamper.v1.json");
+    std::fs::write(&locked_file, serde_json::to_string_pretty(&locked_ont).unwrap()).unwrap();
+    std::fs::write(&tamper_file, serde_json::to_string_pretty(&tamper_locked).unwrap()).unwrap();
+    let pub_locked_init = publish_validated_ontology_file(
+        &http,
+        &gitops_auth,
+        &locked_file,
+        &adls_base,
+        "steward-alice",
+    )
+    .await
+    .unwrap();
+    assert_eq!(pub_locked_init["ok"], true, "check 155: initial locked ontology published to OneLake");
+    assert_eq!(
+        pub_locked_init["plan_sha256"].as_str().unwrap_or("").len(),
+        64,
+        "check 155: publish receipt attaches verifiable 64-hex plan_sha256"
+    );
+    let blocked_pub = publish_validated_ontology_file(
+        &http,
+        &gitops_auth,
+        &tamper_file,
+        &adls_base,
+        "ci-bot",
+    )
+    .await;
+    assert!(
+        blocked_pub.is_err() && blocked_pub.unwrap_err().to_string().contains("locked item(s)"),
+        "check 155: default GitOps publish refuses to modify a locked OneLake item"
+    );
+    let forced_pub = publish_validated_ontology_file_with_options(
+        &http,
+        &gitops_auth,
+        &tamper_file,
+        &adls_base,
+        "steward-alice",
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(forced_pub["ok"], true, "check 155: publish with force_locked=true succeeds");
+    assert_eq!(
+        forced_pub["plan_risk_level"], "critical",
+        "check 155: forced publish receipt honestly logs critical plan_risk_level"
+    );
+    let _ = std::fs::remove_file(&locked_file);
+    let _ = std::fs::remove_file(&tamper_file);
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -3907,8 +4091,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 150,
-            "suite_total": 150,
+            "suite_passed": 155,
+            "suite_total": 155,
             "vector_spotlight_ms": warm_vec_ms,
             "scale_1500_field_ms": scale_1500_ms,
             "discover_p50_ms": discover_ms,

@@ -11,6 +11,10 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Provenance {
@@ -45,6 +49,8 @@ pub struct OntologyModel {
     pub default_date_column: Option<String>,
     pub schema_hash: String,
     pub refresh_gen: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<ModelQuality>,
 }
@@ -75,6 +81,8 @@ pub struct OntologyConcept {
     pub key_type: String,
     pub bindings: Vec<ConceptBinding>,
     pub state: String, // auto | certified | conflicted
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
     pub provenance: Provenance,
 }
 
@@ -130,6 +138,8 @@ pub struct OntologyMetric {
     pub safety: MetricSafety,
     pub bindings: Vec<MetricBinding>,
     pub state: String, // auto | certified | conflicted
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
     pub provenance: Provenance,
 }
 
@@ -184,6 +194,8 @@ pub struct OntologyLink {
     pub grain_rule: Option<GrainRule>,
     pub verification: LinkVerification,
     pub state: String, // auto | certified | conflicted
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
     pub provenance: Provenance,
 }
 
@@ -444,7 +456,7 @@ pub fn draft_from_models(
         model_hashes.insert(m.model_id.clone(), sh.clone());
         let prev = existing_models.get(m.model_id.as_str()).copied();
         let status = prev
-            .filter(|p| p.status == "certified")
+            .filter(|p| p.status == "certified" || p.locked)
             .map(|p| p.status.clone())
             .unwrap_or_else(|| infer_model_status(&m.model_name).to_string());
         models_out.push(OntologyModel {
@@ -462,6 +474,7 @@ pub fn draft_from_models(
                 .or_else(|| detect_default_date_column(m)),
             schema_hash: sh,
             refresh_gen: m.refresh_gen.clone(),
+            locked: prev.map(|p| p.locked).unwrap_or(false),
             quality: prev.and_then(|p| p.quality.clone()),
         });
     }
@@ -480,7 +493,10 @@ pub fn draft_from_models(
         let cname = if concept_name.is_empty() { key_col.as_str() } else { concept_name };
         let cid = format!("concept.{}", slug(cname));
 
-        if let Some(cert) = existing_concepts.get(cid.as_str()).filter(|c| c.state == "certified") {
+        if let Some(cert) = existing_concepts
+            .get(cid.as_str())
+            .filter(|c| c.state == "certified" || c.locked)
+        {
             concepts_out.push((*cert).clone());
             continue;
         }
@@ -523,7 +539,10 @@ pub fn draft_from_models(
             let anchor = &bindings[0];
             for other in bindings.iter().skip(1) {
                 let lid = format!("link.{}.{}.{}", slug(cname), slug(&anchor.model_id), slug(&other.model_id));
-                if let Some(cert_link) = existing_links.get(lid.as_str()).filter(|l| l.state == "certified") {
+                if let Some(cert_link) = existing_links
+                    .get(lid.as_str())
+                    .filter(|l| l.state == "certified" || l.locked)
+                {
                     links_out.push((*cert_link).clone());
                 } else {
                     links_out.push(OntologyLink {
@@ -552,6 +571,7 @@ pub fn draft_from_models(
                             verified_at: now.clone(),
                         },
                         state: "auto".into(),
+                        locked: false,
                         provenance: prov.clone(),
                     });
                 }
@@ -567,6 +587,7 @@ pub fn draft_from_models(
                 key_type,
                 bindings,
                 state: "auto".into(),
+                locked: false,
                 provenance: prov.clone(),
             });
         }
@@ -593,8 +614,11 @@ pub fn draft_from_models(
         let mid = format!("metric.{}", slug(&canonical_name));
         let is_conflict = conflict_names.contains(&mkey);
 
-        // Preserve human-certified metric and check for DAX/schema hash drift!
-        if let Some(cert) = existing_metrics.get(mid.as_str()).filter(|x| x.state == "certified") {
+        // Preserve human-certified or locked metric and check for DAX/schema hash drift!
+        if let Some(cert) = existing_metrics
+            .get(mid.as_str())
+            .filter(|x| x.state == "certified" || x.locked)
+        {
             for b in &cert.bindings {
                 if let Some((live_m, live_mea)) = entries.iter().find(|(lm, _)| lm.model_id == b.model_id) {
                     let cur_dax_hash = sha256_hex(&live_mea.expression);
@@ -731,6 +755,7 @@ pub fn draft_from_models(
             safety,
             bindings,
             state: if is_conflict { "conflicted".into() } else { "auto".into() },
+            locked: false,
             provenance: prov.clone(),
         });
     }
@@ -1213,4 +1238,322 @@ pub fn diff_ontologies(old: &VirtualOntology, new: &VirtualOntology) -> Value {
         "concepts": { "added": concepts_added, "removed": concepts_removed },
         "links": { "added": links_added, "removed": links_removed },
     })
+}
+
+/// Compute a deterministic Terraform-style change plan between two Open Fabric Ontology v1 snapshots:
+/// risk score (0..100), risk level, locked ID violation checks, downstream blast radius
+/// (affected models, metrics, synonyms, links), and a verifiable SHA-256 plan receipt.
+pub fn plan_ontology_change(old: &VirtualOntology, new: &VirtualOntology) -> Value {
+    let diff = diff_ontologies(old, new);
+    let mut breaking_changes: Vec<String> = diff["breaking_changes"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut locked_violations: Vec<String> = Vec::new();
+    let mut affected_models: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut affected_metrics: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut affected_synonyms: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut affected_links: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut impacted_model_ids: HashSet<String> = HashSet::new();
+
+    let model_name_by_id: HashMap<&str, &str> = old
+        .models
+        .iter()
+        .chain(new.models.iter())
+        .map(|m| (m.model_id.as_str(), m.name.as_str()))
+        .collect();
+    let model_label = |id: &str| -> String {
+        model_name_by_id
+            .get(id)
+            .map(|n| format!("{n} ({id})"))
+            .unwrap_or_else(|| id.to_string())
+    };
+
+    let old_models: HashMap<&str, &OntologyModel> = old.models.iter().map(|m| (m.model_id.as_str(), m)).collect();
+    let new_models: HashMap<&str, &OntologyModel> = new.models.iter().map(|m| (m.model_id.as_str(), m)).collect();
+    let mut cert_modified = 0usize;
+    let mut auto_removed = 0usize;
+    let mut link_safety_changes = 0usize;
+    let mut added_count = 0usize;
+    let mut removed_count = 0usize;
+    let mut changed_count = 0usize;
+
+    for (id, om) in &old_models {
+        match new_models.get(id) {
+            None => {
+                removed_count += 1;
+                if om.status != "certified" {
+                    auto_removed += 1;
+                }
+                affected_models.insert(model_label(id));
+                impacted_model_ids.insert((*id).to_string());
+                if om.locked {
+                    locked_violations.push(format!("Locked model '{}' ({id}) removed", om.name));
+                }
+            }
+            Some(nm) => {
+                let changed = om.status != nm.status
+                    || om.name != nm.name
+                    || om.default_date_column != nm.default_date_column
+                    || om.locked != nm.locked;
+                if changed {
+                    changed_count += 1;
+                    affected_models.insert(model_label(id));
+                    if om.status != nm.status {
+                        impacted_model_ids.insert((*id).to_string());
+                    }
+                    if om.locked {
+                        locked_violations.push(format!("Locked model '{}' ({id}) modified", om.name));
+                    } else if om.status == "certified" && nm.status == "certified" {
+                        cert_modified += 1;
+                    }
+                }
+            }
+        }
+    }
+    for (id, nm) in &new_models {
+        if !old_models.contains_key(id) {
+            added_count += 1;
+            affected_models.insert(format!("{} ({id})", nm.name));
+        }
+    }
+
+    let old_metrics: HashMap<&str, &OntologyMetric> = old.metrics.iter().map(|m| (m.id.as_str(), m)).collect();
+    let new_metrics: HashMap<&str, &OntologyMetric> = new.metrics.iter().map(|m| (m.id.as_str(), m)).collect();
+    for (id, om) in &old_metrics {
+        let bound_to_impacted = om
+            .bindings
+            .iter()
+            .any(|b| impacted_model_ids.contains(&b.model_id));
+        if bound_to_impacted {
+            affected_metrics.insert(om.name.clone());
+            for s in &om.synonyms {
+                affected_synonyms.insert(s.clone());
+            }
+        }
+        match new_metrics.get(id) {
+            None => {
+                removed_count += 1;
+                if om.state != "certified" {
+                    auto_removed += 1;
+                }
+                affected_metrics.insert(om.name.clone());
+                for s in &om.synonyms {
+                    affected_synonyms.insert(s.clone());
+                }
+                for b in &om.bindings {
+                    affected_models.insert(model_label(&b.model_id));
+                }
+                if om.locked {
+                    locked_violations.push(format!("Locked metric '{}' ({id}) removed", om.name));
+                }
+            }
+            Some(nm) => {
+                let bindings_changed = serde_json::to_string(&om.bindings).ok()
+                    != serde_json::to_string(&nm.bindings).ok();
+                let changed = om.name != nm.name
+                    || om.state != nm.state
+                    || om.safety.additivity != nm.safety.additivity
+                    || om.owner_model_id != nm.owner_model_id
+                    || om.synonyms != nm.synonyms
+                    || om.locked != nm.locked
+                    || bindings_changed;
+                if changed {
+                    changed_count += 1;
+                    affected_metrics.insert(nm.name.clone());
+                    for s in om.synonyms.iter().chain(nm.synonyms.iter()) {
+                        affected_synonyms.insert(s.clone());
+                    }
+                    for b in om.bindings.iter().chain(nm.bindings.iter()) {
+                        affected_models.insert(model_label(&b.model_id));
+                    }
+                    if om.locked {
+                        locked_violations.push(format!("Locked metric '{}' ({id}) modified", om.name));
+                    } else if om.state == "certified" && nm.state == "certified" {
+                        cert_modified += 1;
+                    }
+                    if om.safety.additivity != "additive" && nm.safety.additivity == "additive" {
+                        breaking_changes.push(format!(
+                            "Metric '{}' ({id}) safety weakened from '{}' to 'additive'",
+                            om.name, om.safety.additivity
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for (id, nm) in &new_metrics {
+        if !old_metrics.contains_key(id) {
+            added_count += 1;
+            affected_metrics.insert(nm.name.clone());
+        }
+    }
+
+    let old_concepts: HashMap<&str, &OntologyConcept> = old.concepts.iter().map(|c| (c.id.as_str(), c)).collect();
+    let new_concepts: HashMap<&str, &OntologyConcept> = new.concepts.iter().map(|c| (c.id.as_str(), c)).collect();
+    for (id, oc) in &old_concepts {
+        match new_concepts.get(id) {
+            None => {
+                removed_count += 1;
+                if oc.state != "certified" {
+                    auto_removed += 1;
+                }
+                for s in &oc.synonyms {
+                    affected_synonyms.insert(s.clone());
+                }
+                for b in &oc.bindings {
+                    affected_models.insert(model_label(&b.model_id));
+                }
+                if oc.locked {
+                    locked_violations.push(format!("Locked concept '{}' ({id}) removed", oc.name));
+                }
+            }
+            Some(nc) => {
+                let bindings_changed = serde_json::to_string(&oc.bindings).ok()
+                    != serde_json::to_string(&nc.bindings).ok();
+                let changed = oc.name != nc.name
+                    || oc.state != nc.state
+                    || oc.key_type != nc.key_type
+                    || oc.synonyms != nc.synonyms
+                    || oc.locked != nc.locked
+                    || bindings_changed;
+                if changed {
+                    changed_count += 1;
+                    for s in oc.synonyms.iter().chain(nc.synonyms.iter()) {
+                        affected_synonyms.insert(s.clone());
+                    }
+                    if oc.locked {
+                        locked_violations.push(format!("Locked concept '{}' ({id}) modified", oc.name));
+                    } else if oc.state == "certified" && nc.state == "certified" {
+                        cert_modified += 1;
+                    }
+                }
+            }
+        }
+    }
+    for id in new_concepts.keys() {
+        if !old_concepts.contains_key(id) {
+            added_count += 1;
+        }
+    }
+
+    let old_links: HashMap<&str, &OntologyLink> = old.links.iter().map(|l| (l.id.as_str(), l)).collect();
+    let new_links: HashMap<&str, &OntologyLink> = new.links.iter().map(|l| (l.id.as_str(), l)).collect();
+    for (id, ol) in &old_links {
+        if impacted_model_ids.contains(&ol.from.model_id) || impacted_model_ids.contains(&ol.to.model_id) {
+            affected_links.insert((*id).to_string());
+        }
+        match new_links.get(id) {
+            None => {
+                removed_count += 1;
+                if ol.state != "certified" {
+                    auto_removed += 1;
+                }
+                affected_links.insert((*id).to_string());
+                affected_models.insert(model_label(&ol.from.model_id));
+                affected_models.insert(model_label(&ol.to.model_id));
+                if ol.locked {
+                    locked_violations.push(format!("Locked link '{id}' removed"));
+                }
+            }
+            Some(nl) => {
+                let changed = ol.join_safety != nl.join_safety
+                    || ol.cardinality != nl.cardinality
+                    || ol.state != nl.state
+                    || ol.locked != nl.locked
+                    || ol.from.model_id != nl.from.model_id
+                    || ol.from.table != nl.from.table
+                    || ol.from.column != nl.from.column
+                    || ol.to.model_id != nl.to.model_id
+                    || ol.to.table != nl.to.table
+                    || ol.to.column != nl.to.column;
+                if changed {
+                    changed_count += 1;
+                    affected_links.insert((*id).to_string());
+                    affected_models.insert(model_label(&ol.from.model_id));
+                    affected_models.insert(model_label(&ol.to.model_id));
+                    if ol.locked {
+                        locked_violations.push(format!("Locked link '{id}' modified"));
+                    } else if ol.state == "certified" && nl.state == "certified" {
+                        cert_modified += 1;
+                    }
+                    if ol.join_safety != nl.join_safety {
+                        link_safety_changes += 1;
+                        if ol.join_safety == "safe_treatas" && nl.join_safety == "steward_only" {
+                            breaking_changes.push(format!(
+                                "Link '{id}' joinSafety downgraded from 'safe_treatas' to 'steward_only'"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (id, nl) in &new_links {
+        if !old_links.contains_key(id) {
+            added_count += 1;
+            affected_links.insert((*id).to_string());
+            affected_models.insert(model_label(&nl.from.model_id));
+            affected_models.insert(model_label(&nl.to.model_id));
+        }
+    }
+
+    breaking_changes.sort();
+    breaking_changes.dedup();
+    locked_violations.sort();
+    locked_violations.dedup();
+
+    // Deterministic risk score (0..100):
+    // Any locked violation immediately jumps to >= 75 (critical); breaking changes add +25 each.
+    let mut risk: usize = 0;
+    if !locked_violations.is_empty() {
+        risk += 75 + (locked_violations.len().saturating_sub(1) * 15);
+    }
+    risk += breaking_changes.len() * 25;
+    risk += cert_modified * 10;
+    risk += auto_removed * 10;
+    risk += link_safety_changes * 15;
+    risk += (added_count * 2).min(20);
+    let risk_score = risk.min(100);
+    let risk_level = match risk_score {
+        0..=24 => "low",
+        25..=49 => "medium",
+        50..=74 => "high",
+        _ => "critical",
+    };
+
+    let has_breaking = !breaking_changes.is_empty();
+    let safe_to_apply = !has_breaking && locked_violations.is_empty();
+
+    let mut plan = json!({
+        "from_version": old.version,
+        "to_version": new.version,
+        "safe_to_apply": safe_to_apply,
+        "risk_score": risk_score,
+        "risk_level": risk_level,
+        "has_breaking_changes": has_breaking,
+        "breaking_changes": breaking_changes,
+        "locked_violations": locked_violations,
+        "blast_radius": {
+            "affected_models": affected_models.into_iter().collect::<Vec<_>>(),
+            "affected_metrics": affected_metrics.into_iter().collect::<Vec<_>>(),
+            "affected_synonyms": affected_synonyms.into_iter().collect::<Vec<_>>(),
+            "affected_links": affected_links.into_iter().collect::<Vec<_>>(),
+        },
+        "summary": {
+            "added": added_count,
+            "removed": removed_count,
+            "changed": changed_count,
+            "breaking_count": breaking_changes.len(),
+            "locked_violation_count": locked_violations.len(),
+        },
+        "diff": diff,
+    });
+    let plan_sha256 = sha256_hex(&serde_json::to_string(&plan).unwrap_or_default());
+    plan["plan_sha256"] = json!(plan_sha256);
+    plan
 }

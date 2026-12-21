@@ -7,7 +7,7 @@ use open_fabric_ontology::fabric::FabricClient;
 use open_fabric_ontology::http::serve_http;
 use open_fabric_ontology::mcp::serve_stdio;
 use open_fabric_ontology::onelake::{
-    load_ontology_from_source, publish_validated_ontology_file, OntologySource,
+    load_ontology_from_source, publish_validated_ontology_file_with_options, OntologySource,
 };
 use open_fabric_ontology::ontology;
 use std::path::PathBuf;
@@ -121,12 +121,29 @@ enum Cmd {
         #[arg(long)]
         fail_on_breaking: bool,
     },
+    /// Terraform-style change plan between two ontology versions: blast radius, risk score (0-100),
+    /// locked certified ID checks, and a verifiable SHA-256 plan receipt (CI gate).
+    Plan {
+        /// Baseline ontology (local JSON path, `onelake://...`, or `https://...`).
+        old: String,
+        /// Candidate ontology (local JSON path, `onelake://...`, or `https://...`).
+        new: String,
+        /// Exit non-zero if any breaking change or locked ID violation is detected.
+        #[arg(long)]
+        fail_on_breaking: bool,
+        /// Optional maximum allowed risk score (0-100); exits non-zero if exceeded.
+        #[arg(long)]
+        max_risk: Option<usize>,
+    },
     /// Validate a reviewed local ontology JSON file and atomically publish it to a shared OneLake store (GitOps CI).
     Publish {
         /// Local reviewed `ontology.v1.json` file path.
         file: PathBuf,
         /// Target OneLake base URI (e.g. `onelake://<Workspace>/<Lakehouse>.Lakehouse/Files/ontology/v1`).
         target: String,
+        /// Explicitly allow modifying or removing items marked `locked: true` in the live OneLake ontology.
+        #[arg(long)]
+        force_locked: bool,
     },
 }
 
@@ -149,16 +166,51 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
-    if let Some(Cmd::Publish { file, target }) = &cli.cmd {
-        let receipt = publish_validated_ontology_file(
+    if let Some(Cmd::Publish {
+        file,
+        target,
+        force_locked,
+    }) = &cli.cmd
+    {
+        let receipt = publish_validated_ontology_file_with_options(
             &http,
             &auth,
             file,
             target,
             "open-fabric-ontology-ci",
+            *force_locked,
         )
         .await?;
         println!("{}", serde_json::to_string_pretty(&receipt)?);
+        return Ok(());
+    }
+    if let Some(Cmd::Plan {
+        old,
+        new,
+        fail_on_breaking,
+        max_risk,
+    }) = &cli.cmd
+    {
+        let old_src = OntologySource::parse(old)?;
+        let new_src = OntologySource::parse(new)?;
+        let old_ont = load_ontology_from_source(&http, &auth, &old_src).await?;
+        let new_ont = load_ontology_from_source(&http, &auth, &new_src).await?;
+        let plan = ontology::plan_ontology_change(&old_ont, &new_ont);
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        let safe = plan["safe_to_apply"].as_bool().unwrap_or(false);
+        if *fail_on_breaking && !safe {
+            bail!(
+                "Ontology plan blocked: {} breaking change(s), {} locked violation(s)",
+                plan["summary"]["breaking_count"].as_u64().unwrap_or(0),
+                plan["summary"]["locked_violation_count"].as_u64().unwrap_or(0)
+            );
+        }
+        if let Some(cap) = max_risk {
+            let score = plan["risk_score"].as_u64().unwrap_or(100) as usize;
+            if score > *cap {
+                bail!("Ontology plan risk_score {score} exceeds --max-risk {cap}");
+            }
+        }
         return Ok(());
     }
     if let Some(Cmd::Diff {
@@ -305,6 +357,7 @@ async fn main() -> Result<()> {
         Some(Cmd::Login { .. })
         | Some(Cmd::Validate { .. })
         | Some(Cmd::Diff { .. })
+        | Some(Cmd::Plan { .. })
         | Some(Cmd::Publish { .. }) => unreachable!(),
     }
 }

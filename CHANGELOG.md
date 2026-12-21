@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.4.0 (2026-12-22)
+
+- Added Terraform-style `plan <old> <new> [--fail-on-breaking] [--max-risk <0..100>]` CLI subcommand and `plan_ontology_change` library API: computes a deterministic risk score (`0` to `100`), risk level (`low`, `medium`, `high`, `critical`), cascading downstream `blast_radius` (`affected_models`, `affected_metrics`, `affected_synonyms`, `affected_links`), `safe_to_apply` gate, and a verifiable 64-hex `plan_sha256` receipt.
+- Added optional `locked: true` governance protection on `models`, `concepts`, `metrics`, and `links` in `schemas/virtual-ontology.v1.schema.json` and `src/ontology.rs`: `draft_from_models` preserves locked items verbatim across live refreshes, `plan` flags locked edits or removals as `critical` violations, and GitOps `publish <file> <onelake://...>` refuses locked changes unless `--force-locked` is passed (attaching `plan_risk_score`, `plan_risk_level`, and `plan_sha256` to the publish receipt).
+- Expanded automated release verification suite to `155 / 155` checks (`0` clippy warnings).
+
 ## v1.3.0 (2026-12-22)
 
 - Added zero-config, ontology-governed automatic model routing when `model` is omitted in `query`, `query_batch`, and `explain` (across MCP, HTTP sidecar, and Rust library): resolves business terms and synonyms (`"opex"` -> `Finance_SM`) by preferring certified metric bindings, then certified models, then unique schema/catalog matches, and returns a transparent `routed_model_via` receipt.
