@@ -676,6 +676,35 @@ pub async fn rollback_onelake_v1(
     Ok((restored, receipt))
 }
 
+/// Load a `VirtualOntology` directly from any `OntologySource` (local file, OneLake v1 store, or HTTPS JSON).
+pub async fn load_ontology_from_source(
+    http: &Client,
+    auth: &AuthProvider,
+    source: &OntologySource,
+) -> Result<VirtualOntology> {
+    match source {
+        OntologySource::LocalFile(path) => crate::ontology::load_ontology_file(path),
+        OntologySource::OneLakeBase { base_url } => {
+            match read_onelake_v1(http, auth, base_url, None, None).await? {
+                Some(RemoteOntologyRead::Loaded { ontology, .. }) => Ok(*ontology),
+                _ => bail!("No ontology snapshot found at '{base_url}/current.json'"),
+            }
+        }
+        OntologySource::OneLakeFile { url } => {
+            match read_remote_json(http, auth, url, true, None).await? {
+                RemoteOntologyRead::Loaded { ontology, .. } => Ok(*ontology),
+                RemoteOntologyRead::NotModified { .. } => bail!("Unexpected 304 without cached copy"),
+            }
+        }
+        OntologySource::HttpJson { url } => {
+            match read_remote_json(http, auth, url, false, None).await? {
+                RemoteOntologyRead::Loaded { ontology, .. } => Ok(*ontology),
+                RemoteOntologyRead::NotModified { .. } => bail!("Unexpected 304 without cached copy"),
+            }
+        }
+    }
+}
+
 fn is_onelake_url(url: &str) -> bool {
     let lower = url.to_lowercase();
     lower.contains(".dfs.fabric.microsoft.com/") || lower.contains(".onelake.fabric.microsoft.com/")

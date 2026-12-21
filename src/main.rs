@@ -6,7 +6,7 @@ use open_fabric_ontology::engine::{RouterEngine, SingleQuerySpec};
 use open_fabric_ontology::fabric::FabricClient;
 use open_fabric_ontology::http::serve_http;
 use open_fabric_ontology::mcp::serve_stdio;
-use open_fabric_ontology::onelake::OntologySource;
+use open_fabric_ontology::onelake::{load_ontology_from_source, OntologySource};
 use open_fabric_ontology::ontology;
 use std::path::PathBuf;
 
@@ -104,6 +104,21 @@ enum Cmd {
         #[arg(long = "to-version")]
         to_version: Option<String>,
     },
+    /// Validate an Open Fabric Ontology JSON file, OneLake store, or HTTPS URL (CI gate; exits non-zero on errors).
+    Validate {
+        /// Local JSON path, `onelake://...`, or `https://...` URL.
+        source: String,
+    },
+    /// Diff two Open Fabric Ontology versions (local, OneLake, or HTTPS) and flag breaking changes to certified items.
+    Diff {
+        /// Baseline ontology (local JSON path, `onelake://...`, or `https://...`).
+        old: String,
+        /// Candidate ontology (local JSON path, `onelake://...`, or `https://...`).
+        new: String,
+        /// Exit non-zero if any breaking change to a certified model, concept, metric, or link is detected.
+        #[arg(long)]
+        fail_on_breaking: bool,
+    },
 }
 
 #[tokio::main]
@@ -114,6 +129,33 @@ async fn main() -> Result<()> {
 
     if let Some(Cmd::Login { tenant }) = &cli.cmd {
         return auth.device_code_login(tenant).await;
+    }
+    if let Some(Cmd::Validate { source }) = &cli.cmd {
+        let src = OntologySource::parse(source)?;
+        let ont = load_ontology_from_source(&http, &auth, &src).await?;
+        let report = ontology::validate_ontology(&ont);
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report.ok {
+            bail!("Ontology validation failed with {} error(s)", report.errors.len());
+        }
+        return Ok(());
+    }
+    if let Some(Cmd::Diff {
+        old,
+        new,
+        fail_on_breaking,
+    }) = &cli.cmd
+    {
+        let old_src = OntologySource::parse(old)?;
+        let new_src = OntologySource::parse(new)?;
+        let old_ont = load_ontology_from_source(&http, &auth, &old_src).await?;
+        let new_ont = load_ontology_from_source(&http, &auth, &new_src).await?;
+        let report = ontology::diff_ontologies(&old_ont, &new_ont);
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if *fail_on_breaking && report["has_breaking_changes"].as_bool().unwrap_or(false) {
+            bail!("Ontology diff detected breaking changes to certified definitions");
+        }
+        return Ok(());
     }
 
     let fabric = FabricClient::new(http, auth);
@@ -239,6 +281,8 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&receipt)?);
             Ok(())
         }
-        Some(Cmd::Login { .. }) => unreachable!(),
+        Some(Cmd::Login { .. })
+        | Some(Cmd::Validate { .. })
+        | Some(Cmd::Diff { .. }) => unreachable!(),
     }
 }

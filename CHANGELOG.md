@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Added deterministic `validate <source>` and `diff <old> <new> [--fail-on-breaking]` CLI subcommands (plus library APIs `validate_ontology` and `diff_ontologies`) supporting local JSON files, shared OneLake `v1` stores, and HTTPS URLs for zero-config CI/PR gating.
+- Enforced `assert_metadata_only` inside `load_ontology_file` so local ontology overlays block forbidden raw data fields (`rawDax`, `rows`, `cells`, `sampleValues`, `distinctValues`) identically to OneLake and HTTPS overlays.
+- Expanded automated release verification suite to `140 / 140` checks (`0` clippy warnings).
+
 ## v1.1.0 (2026-12-21)
 
 - Renamed repository, Rust crate, compiled binary, CLI, MCP `serverInfo`, HTTP `/health`, and JSON Schema `$id`s to **`open-fabric-ontology`** (`https://github.com/tenfingerseddy/open-fabric-ontology`) and standardized the Vector Spotlight schema tag to `open-fabric-ontology.spotlight.v1`.

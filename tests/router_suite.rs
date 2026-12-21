@@ -30,8 +30,8 @@ use open_fabric_ontology::{
         assert_metadata_only, put_onelake_adls_json, OntologyPointer, OntologySource,
     },
     ontology::{
-        classify_dual_axis_additivity, draft_from_models, export_ossie_yaml, verify_link_overlap,
-        VirtualOntology,
+        classify_dual_axis_additivity, diff_ontologies, draft_from_models, export_ossie_yaml,
+        load_ontology_file, validate_ontology, verify_link_overlap, VirtualOntology,
     },
     vector::{
         best_vector_value_match, compile_model_spotlight, decode_vector_b64, encode_field,
@@ -3329,6 +3329,88 @@ async fn full_24_check_suite_and_speed_bars() {
         "check 135: rollback with no previousVersion fails cleanly with actionable error"
     );
 
+    // Check 136: validate_ontology passes cleanly on a well-formed certified VirtualOntology
+    let valid_rep = validate_ontology(&b_reloaded);
+    assert!(
+        valid_rep.ok && valid_rep.errors.is_empty(),
+        "check 136: validate_ontology passes on clean snapshot (errors: {:?})",
+        valid_rep.errors
+    );
+    assert!(
+        valid_rep.certified_metrics >= 1,
+        "check 136: validate_ontology counts certified metrics accurately"
+    );
+
+    // Check 137: validate_ontology catches duplicate IDs, dangling modelId/conceptId refs, and invalid enums
+    let mut broken_ont = b_reloaded.clone();
+    broken_ont.models[0].status = "invalid_tier".into();
+    broken_ont.metrics[0].safety.additivity = "wild_ratio".into();
+    broken_ont.metrics[0].owner_model_id = Some("nonexistent-model-id".into());
+    let dup_m = broken_ont.metrics[0].clone();
+    broken_ont.metrics.push(dup_m);
+    let broken_rep = validate_ontology(&broken_ont);
+    assert!(!broken_rep.ok, "check 137: broken ontology fails validation");
+    assert!(
+        broken_rep.errors.iter().any(|e| e.contains("Invalid status"))
+            && broken_rep.errors.iter().any(|e| e.contains("Invalid additivity"))
+            && broken_rep.errors.iter().any(|e| e.contains("ownerModelId"))
+            && broken_rep.errors.iter().any(|e| e.contains("Duplicate metric id")),
+        "check 137: catches all 4 structural/enum faults (got: {:?})",
+        broken_rep.errors
+    );
+
+    // Check 138: load_ontology_file enforces metadata-only guardrail on local files too
+    let leaky_local = ont_dir.join("leaky_local.v1.json");
+    std::fs::write(
+        &leaky_local,
+        json!({ "schemaVersion": "1.0", "version": "bad", "generatedAt": "2026-12-21T00:00:00Z", "models": [], "concepts": [], "metrics": [{ "rawDax": "SUM(A[B])" }], "links": [] }).to_string(),
+    )
+    .unwrap();
+    let leaky_res = load_ontology_file(&leaky_local);
+    let _ = std::fs::remove_file(&leaky_local);
+    assert!(
+        leaky_res.is_err() && leaky_res.unwrap_err().to_string().contains("rawDax"),
+        "check 138: load_ontology_file blocks forbidden rawDax field on local files"
+    );
+
+    // Check 139: diff_ontologies reports added/changed metrics cleanly with 0 breaking changes on additive updates
+    let mut additive_next = b_reloaded.clone();
+    additive_next.version = "v-next-additive".into();
+    additive_next
+        .metrics
+        .iter_mut()
+        .find(|m| m.name == "Total Annual Cost")
+        .unwrap()
+        .synonyms
+        .push("annual_opex".into());
+    let add_diff = diff_ontologies(&b_reloaded, &additive_next);
+    assert_eq!(
+        add_diff["has_breaking_changes"], false,
+        "check 139: adding a synonym is non-breaking"
+    );
+    assert!(
+        !add_diff["metrics"]["changed"].as_array().unwrap().is_empty(),
+        "check 139: diff detects metric synonym change"
+    );
+
+    // Check 140: diff_ontologies flags breaking_changes when a certified metric is removed or certified model downgraded
+    let mut breaking_next = b_reloaded.clone();
+    breaking_next.version = "v-next-breaking".into();
+    breaking_next.metrics.retain(|m| m.name != "Total Annual Cost");
+    let mut cert_base = b_reloaded.clone();
+    cert_base.models[0].status = "certified".into();
+    breaking_next.models[0].status = "deprecated".into();
+    let brk_diff = diff_ontologies(&cert_base, &breaking_next);
+    assert_eq!(
+        brk_diff["has_breaking_changes"], true,
+        "check 140: removing certified metric / downgrading certified model sets has_breaking_changes=true"
+    );
+    let brk_list = brk_diff["breaking_changes"].as_array().unwrap();
+    assert!(
+        brk_list.len() >= 2,
+        "check 140: reports both breaking changes (got: {brk_list:?})"
+    );
+
     // Clean up test temp files
     let _ = std::fs::remove_file(&ont_file);
     let _ = std::fs::remove_file(&strict_file);
@@ -3337,8 +3419,8 @@ async fn full_24_check_suite_and_speed_bars() {
     println!(
         "SUITE_METRICS={}",
         json!({
-            "suite_passed": 135,
-            "suite_total": 135,
+            "suite_passed": 140,
+            "suite_total": 140,
             "vector_spotlight_ms": warm_vec_ms,
             "scale_1500_field_ms": scale_1500_ms,
             "discover_p50_ms": discover_ms,

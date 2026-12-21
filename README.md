@@ -43,6 +43,10 @@ Publish one shared, portable Virtual Ontology (`schemas/virtual-ontology.v1.sche
 # Instant atomic rollback to previous (or named) immutable OneLake snapshot:
 ./target/release/open-fabric-ontology rollback "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1"
 
+# Validate or diff any ontology (local JSON, OneLake, or HTTPS) in CI:
+./target/release/open-fabric-ontology validate "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1"
+./target/release/open-fabric-ontology diff "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" ./pr-ontology.v1.json --fail-on-breaking
+
 # Every user/agent reads the exact same shared OneLake ontology (or an https:// Git raw URL or local file):
 ./target/release/open-fabric-ontology --ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" discover revenue
 
@@ -91,7 +95,7 @@ Pass `["--workspace", "Finance Prod"]` in `args` to scope to one workspace.
 ## Run the Automated Verification Suite
 
 ```bash
-# Offline 135-check HTTP/2 mock suite + cold-boot & cache speed bars:
+# Offline 140-check HTTP/2 mock suite + cold-boot & cache speed bars:
 ./eval.sh
 
 # Live Microsoft Fabric speed & fidelity benchmark on your own workspace:

@@ -231,7 +231,9 @@ pub struct GapQueue {
 
 pub fn load_ontology_file(path: &Path) -> Result<VirtualOntology> {
     let raw = std::fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&raw)?)
+    let val: Value = serde_json::from_str(&raw)?;
+    crate::onelake::assert_metadata_only(&val)?;
+    Ok(serde_json::from_value(val)?)
 }
 
 fn slug(s: &str) -> String {
@@ -932,4 +934,283 @@ pub fn get_lineage(ont: &VirtualOntology, id_or_name: &str) -> Value {
         });
     }
     json!({ "found": false, "query": id_or_name })
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OntologyValidationReport {
+    pub ok: bool,
+    pub version: String,
+    pub models: usize,
+    pub concepts: usize,
+    pub metrics: usize,
+    pub links: usize,
+    pub certified_models: usize,
+    pub certified_concepts: usize,
+    pub certified_metrics: usize,
+    pub certified_links: usize,
+    pub errors: Vec<String>,
+}
+
+/// Deterministic structural & enum validation for an Open Fabric Ontology v1 snapshot.
+/// Checks schemaVersion, duplicate IDs, dangling model/concept references, valid enums, and SHA-256 format.
+pub fn validate_ontology(ont: &VirtualOntology) -> OntologyValidationReport {
+    let mut errors = Vec::new();
+    if ont.schema_version != "1.0" {
+        errors.push(format!(
+            "Unsupported schemaVersion '{}' (expected '1.0')",
+            ont.schema_version
+        ));
+    }
+    if ont.version.trim().is_empty() {
+        errors.push("version must not be empty".to_string());
+    }
+    if let Some(sha) = &ont.sha256 {
+        let valid_hex = sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !valid_hex {
+            errors.push(format!("sha256 '{sha}' must be 64 lowercase hex characters"));
+        }
+    }
+
+    let mut model_ids: HashSet<&str> = HashSet::new();
+    for m in &ont.models {
+        if !model_ids.insert(m.model_id.as_str()) {
+            errors.push(format!("Duplicate modelId '{}'", m.model_id));
+        }
+        if !matches!(m.status.as_str(), "certified" | "promoted" | "working" | "deprecated") {
+            errors.push(format!("Invalid status '{}' on model '{}'", m.status, m.model_id));
+        }
+    }
+
+    let mut concept_ids: HashSet<&str> = HashSet::new();
+    for c in &ont.concepts {
+        if !concept_ids.insert(c.id.as_str()) {
+            errors.push(format!("Duplicate concept id '{}'", c.id));
+        }
+        if !matches!(c.state.as_str(), "auto" | "certified" | "conflicted") {
+            errors.push(format!("Invalid state '{}' on concept '{}'", c.state, c.id));
+        }
+        for b in &c.bindings {
+            if !model_ids.contains(b.model_id.as_str()) {
+                errors.push(format!(
+                    "Concept '{}' binding references unknown modelId '{}'",
+                    c.id, b.model_id
+                ));
+            }
+        }
+    }
+
+    let mut metric_ids: HashSet<&str> = HashSet::new();
+    for m in &ont.metrics {
+        if !metric_ids.insert(m.id.as_str()) {
+            errors.push(format!("Duplicate metric id '{}'", m.id));
+        }
+        if !matches!(m.state.as_str(), "auto" | "certified" | "conflicted") {
+            errors.push(format!("Invalid state '{}' on metric '{}'", m.state, m.id));
+        }
+        if !matches!(
+            m.safety.additivity.as_str(),
+            "additive" | "semi_additive_time" | "non_additive"
+        ) {
+            errors.push(format!(
+                "Invalid additivity '{}' on metric '{}'",
+                m.safety.additivity, m.id
+            ));
+        }
+        if let Some(owner) = &m.owner_model_id {
+            if !model_ids.contains(owner.as_str()) {
+                errors.push(format!(
+                    "Metric '{}' ownerModelId '{}' does not exist in models",
+                    m.id, owner
+                ));
+            }
+        }
+        for b in &m.bindings {
+            if !model_ids.contains(b.model_id.as_str()) {
+                errors.push(format!(
+                    "Metric '{}' binding references unknown modelId '{}'",
+                    m.id, b.model_id
+                ));
+            }
+        }
+    }
+
+    let mut link_ids: HashSet<&str> = HashSet::new();
+    for l in &ont.links {
+        if !link_ids.insert(l.id.as_str()) {
+            errors.push(format!("Duplicate link id '{}'", l.id));
+        }
+        if !concept_ids.contains(l.concept_id.as_str()) {
+            errors.push(format!(
+                "Link '{}' references unknown conceptId '{}'",
+                l.id, l.concept_id
+            ));
+        }
+        if !model_ids.contains(l.from.model_id.as_str()) {
+            errors.push(format!(
+                "Link '{}' from.modelId '{}' does not exist in models",
+                l.id, l.from.model_id
+            ));
+        }
+        if !model_ids.contains(l.to.model_id.as_str()) {
+            errors.push(format!(
+                "Link '{}' to.modelId '{}' does not exist in models",
+                l.id, l.to.model_id
+            ));
+        }
+        if !matches!(l.cardinality.as_str(), "1:1" | "1:N" | "N:1" | "M:N") {
+            errors.push(format!("Invalid cardinality '{}' on link '{}'", l.cardinality, l.id));
+        }
+        if !matches!(l.join_safety.as_str(), "safe_treatas" | "steward_only") {
+            errors.push(format!("Invalid joinSafety '{}' on link '{}'", l.join_safety, l.id));
+        }
+        if !matches!(l.state.as_str(), "auto" | "certified" | "conflicted") {
+            errors.push(format!("Invalid state '{}' on link '{}'", l.state, l.id));
+        }
+    }
+
+    OntologyValidationReport {
+        ok: errors.is_empty(),
+        version: ont.version.clone(),
+        models: ont.models.len(),
+        concepts: ont.concepts.len(),
+        metrics: ont.metrics.len(),
+        links: ont.links.len(),
+        certified_models: ont.models.iter().filter(|m| m.status == "certified").count(),
+        certified_concepts: ont.concepts.iter().filter(|c| c.state == "certified").count(),
+        certified_metrics: ont.metrics.iter().filter(|m| m.state == "certified").count(),
+        certified_links: ont.links.iter().filter(|l| l.state == "certified").count(),
+        errors,
+    }
+}
+
+/// Compute a deterministic structural diff between two Open Fabric Ontology v1 snapshots,
+/// highlighting added/removed/changed items and flagging breaking changes to certified definitions.
+pub fn diff_ontologies(old: &VirtualOntology, new: &VirtualOntology) -> Value {
+    let old_models: HashMap<&str, &OntologyModel> = old.models.iter().map(|m| (m.model_id.as_str(), m)).collect();
+    let new_models: HashMap<&str, &OntologyModel> = new.models.iter().map(|m| (m.model_id.as_str(), m)).collect();
+    let mut models_added = Vec::new();
+    let mut models_removed = Vec::new();
+    let mut models_changed = Vec::new();
+    let mut breaking_changes = Vec::new();
+
+    for (id, nm) in &new_models {
+        if let Some(om) = old_models.get(id) {
+            if om.status != nm.status || om.name != nm.name {
+                models_changed.push(json!({
+                    "modelId": id,
+                    "name": nm.name,
+                    "statusFrom": om.status,
+                    "statusTo": nm.status,
+                }));
+                if om.status == "certified" && nm.status != "certified" {
+                    breaking_changes.push(format!(
+                        "Certified model '{}' ({}) downgraded from 'certified' to '{}'",
+                        om.name, id, nm.status
+                    ));
+                }
+            }
+        } else {
+            models_added.push(json!({ "modelId": id, "name": nm.name, "status": nm.status }));
+        }
+    }
+    for (id, om) in &old_models {
+        if !new_models.contains_key(id) {
+            models_removed.push(json!({ "modelId": id, "name": om.name, "status": om.status }));
+            if om.status == "certified" {
+                breaking_changes.push(format!("Certified model '{}' ({}) removed", om.name, id));
+            }
+        }
+    }
+
+    let old_metrics: HashMap<&str, &OntologyMetric> = old.metrics.iter().map(|m| (m.id.as_str(), m)).collect();
+    let new_metrics: HashMap<&str, &OntologyMetric> = new.metrics.iter().map(|m| (m.id.as_str(), m)).collect();
+    let mut metrics_added = Vec::new();
+    let mut metrics_removed = Vec::new();
+    let mut metrics_changed = Vec::new();
+
+    for (id, nm) in &new_metrics {
+        if let Some(om) = old_metrics.get(id) {
+            let mut diffs = Vec::new();
+            if om.state != nm.state {
+                diffs.push(format!("state: {} -> {}", om.state, nm.state));
+            }
+            if om.safety.additivity != nm.safety.additivity {
+                diffs.push(format!(
+                    "additivity: {} -> {}",
+                    om.safety.additivity, nm.safety.additivity
+                ));
+            }
+            if om.synonyms != nm.synonyms {
+                diffs.push(format!("synonyms: {:?} -> {:?}", om.synonyms, nm.synonyms));
+            }
+            if om.bindings.len() != nm.bindings.len() {
+                diffs.push(format!("bindings: {} -> {}", om.bindings.len(), nm.bindings.len()));
+            }
+            if !diffs.is_empty() {
+                metrics_changed.push(json!({ "id": id, "name": nm.name, "changes": diffs }));
+                if om.state == "certified" && nm.state != "certified" {
+                    breaking_changes.push(format!(
+                        "Certified metric '{}' ({}) changed state to '{}'",
+                        om.name, id, nm.state
+                    ));
+                }
+            }
+        } else {
+            metrics_added.push(json!({ "id": id, "name": nm.name, "state": nm.state }));
+        }
+    }
+    for (id, om) in &old_metrics {
+        if !new_metrics.contains_key(id) {
+            metrics_removed.push(json!({ "id": id, "name": om.name, "state": om.state }));
+            if om.state == "certified" {
+                breaking_changes.push(format!("Certified metric '{}' ({}) removed", om.name, id));
+            }
+        }
+    }
+
+    let old_concepts: HashMap<&str, &OntologyConcept> = old.concepts.iter().map(|c| (c.id.as_str(), c)).collect();
+    let new_concepts: HashMap<&str, &OntologyConcept> = new.concepts.iter().map(|c| (c.id.as_str(), c)).collect();
+    let concepts_added: Vec<Value> = new_concepts
+        .iter()
+        .filter(|(id, _)| !old_concepts.contains_key(*id))
+        .map(|(id, c)| json!({ "id": id, "name": c.name }))
+        .collect();
+    let mut concepts_removed = Vec::new();
+    for (id, oc) in &old_concepts {
+        if !new_concepts.contains_key(id) {
+            concepts_removed.push(json!({ "id": id, "name": oc.name }));
+            if oc.state == "certified" {
+                breaking_changes.push(format!("Certified concept '{}' ({}) removed", oc.name, id));
+            }
+        }
+    }
+
+    let old_links: HashMap<&str, &OntologyLink> = old.links.iter().map(|l| (l.id.as_str(), l)).collect();
+    let new_links: HashMap<&str, &OntologyLink> = new.links.iter().map(|l| (l.id.as_str(), l)).collect();
+    let links_added: Vec<&str> = new_links
+        .keys()
+        .copied()
+        .filter(|id| !old_links.contains_key(id))
+        .collect();
+    let mut links_removed = Vec::new();
+    for (id, ol) in &old_links {
+        if !new_links.contains_key(id) {
+            links_removed.push(*id);
+            if ol.state == "certified" {
+                breaking_changes.push(format!("Certified link '{id}' removed"));
+            }
+        }
+    }
+
+    breaking_changes.sort();
+    json!({
+        "from_version": old.version,
+        "to_version": new.version,
+        "has_breaking_changes": !breaking_changes.is_empty(),
+        "breaking_changes": breaking_changes,
+        "models": { "added": models_added, "removed": models_removed, "changed": models_changed },
+        "metrics": { "added": metrics_added, "removed": metrics_removed, "changed": metrics_changed },
+        "concepts": { "added": concepts_added, "removed": concepts_removed },
+        "links": { "added": links_added, "removed": links_removed },
+    })
 }
