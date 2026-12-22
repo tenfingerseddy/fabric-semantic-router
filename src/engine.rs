@@ -2445,8 +2445,16 @@ impl RouterEngine {
                 .filter(|c| {
                     let dl = c.data_type.to_lowercase();
                     let nl = c.name.to_lowercase();
+                    let is_noisy_text = [
+                        "note", "audit", "comment", "desc", "log", "memo", "email", "phone",
+                        "url", "uri", "address", "json", "xml", "hash", "guid", "uuid", "token",
+                        "path", "batch",
+                    ]
+                    .iter()
+                    .any(|kw| nl.contains(kw));
                     !c.is_hidden
                         && !c.is_key
+                        && !is_noisy_text
                         && (dl == "string" || dl == "text")
                         && !nl.ends_with("id")
                         && !nl.ends_with("key")
@@ -2463,12 +2471,10 @@ impl RouterEngine {
                     }
                     let nl = c.name.to_lowercase();
                     let is_dim = !c.table.eq_ignore_ascii_case(&measure.table);
-                    let is_exec = matches!(
+                    let is_primary_exec = matches!(nl.as_str(), "region" | "category" | "segment");
+                    let is_secondary_exec = matches!(
                         nl.as_str(),
-                        "region"
-                            | "category"
-                            | "segment"
-                            | "channel"
+                        "channel"
                             | "country"
                             | "state"
                             | "department"
@@ -2481,25 +2487,43 @@ impl RouterEngine {
                             | "group_name"
                     );
                     let is_high_card_name = nl.ends_with("name") && !nl.contains("month") && !nl.contains("day");
-                    let prio = match (is_dim, is_exec, is_high_card_name) {
-                        (true, true, _) => 0,
-                        (true, false, false) => 1,
-                        (false, true, _) => 2,
-                        (true, false, true) => 3,
-                        _ => 4,
+                    let prio = match (is_dim, is_primary_exec, is_secondary_exec, is_high_card_name) {
+                        (true, true, _, _) => 0,
+                        (true, false, true, _) => 1,
+                        (true, false, false, false) => 2,
+                        (false, true, _, _) | (false, false, true, _) => 3,
+                        (true, false, false, true) => 4,
+                        _ => 5,
                     };
                     Some((prio, c.table.to_lowercase(), col))
                 })
                 .collect();
             ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
-            // Pick 1 best executive dimension per distinct table first so one table never starves others
+            // Pick 1 executive dimension (prio <= 1) per distinct table first, then remaining executive
+            // dimensions, before ever falling back to lower-priority or fact-table columns
             let mut cols: Vec<String> = Vec::with_capacity(4);
             let mut used_tables: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (prio, tbl, col) in &ranked {
+                if cols.len() >= 4 || *prio > 1 {
+                    break;
+                }
+                if used_tables.insert(tbl.clone()) {
+                    cols.push(col.clone());
+                }
+            }
+            for (prio, _, col) in &ranked {
+                if cols.len() >= 4 || *prio > 1 {
+                    break;
+                }
+                if !cols.contains(col) {
+                    cols.push(col.clone());
+                }
+            }
             for (_, tbl, col) in &ranked {
                 if cols.len() >= 4 {
                     break;
                 }
-                if used_tables.insert(tbl.clone()) {
+                if used_tables.insert(tbl.clone()) && !cols.contains(col) {
                     cols.push(col.clone());
                 }
             }

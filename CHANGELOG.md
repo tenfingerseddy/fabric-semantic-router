@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.4.3 (2026-12-22)
+
+- Fixed `explain` candidate dimension selection in `src/engine.rs`: excluded high-cardinality free-text and audit/log columns (`note`, `audit`, `comment`, `desc`, `log`, `email`, `url`, `address`, `json`, `hash`, `guid`, `batch`, etc.) and prioritized primary executive dimension columns (`region`, `category`, `segment`) before secondary dimensions or fact-table columns.
+- Live Microsoft Fabric impact: cut cold YoY `explain` latency by `40.6%` (`1,587.5 ms` -> `943.1 ms`, warm `10.6 ms`), eliminated wasted fact-table free-text scans, surfaced all 4 executive axes (`Store[Region]`, `Customer[Region]`, `Product[Category]`, `Customer[Segment]`) in one call, and cut model-less variance question `Q14` wall time `-29.4%` (`17.7 s` -> `12.5 s`) and cost `-28.7%`.
+
 ## v1.4.2 (2026-12-22)
 
 - Enriched `explain` blank-cell `culprit_filters` with inline `valid_values` (fetched in parallel from user-scoped cache or 1 bounded peek) so AI agents diagnose empty cells and list real valid spellings without an extra `peek` turn (`Q07` dropped from `6` -> `2` turns and `-49%` cost).
