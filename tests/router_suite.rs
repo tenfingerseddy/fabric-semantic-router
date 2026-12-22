@@ -1414,6 +1414,14 @@ async fn full_24_check_suite_and_speed_bars() {
         blank_single["culprit_filters"][0]["restored_value"], json!(488001.4),
         "check 57: reports exact unfiltered restored_value"
     );
+    assert!(
+        blank_single["culprit_filters"][0]["valid_values"]
+            .as_array()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false),
+        "check 57: culprit_filters includes inline valid_values so agents skip extra peek turn (got: {})",
+        blank_single["culprit_filters"][0]
+    );
 
     // Check 58: Multi-filter blank explain runs parallel leave-one-out and pinpoints ONLY the culprit filter!
     let blank_multi = eng_a
@@ -3846,6 +3854,26 @@ async fn full_24_check_suite_and_speed_bars() {
     assert_eq!(
         res_opex["resolved"]["bindings"][0]["modelStatus"], "certified",
         "check 149: ontology_resolve enriches binding with modelStatus"
+    );
+    // Also verify unambiguous bare column shorthand ('Region' -> DimRegion[Region]) works with 0 discover turns
+    let short_q = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            group_by: vec!["Region".into()],
+            filters: vec![FilterSpec {
+                column: "Year".into(),
+                values: vec!["2025".into()],
+                op: "is".into(),
+            }],
+            max_rows: 10,
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(
+        short_q["ok"], true,
+        "check 149: unambiguous bare column shorthand ('Region', 'Year') resolves cleanly (got: {short_q})"
     );
     // And verify returned_rows_sum computes exact additive totals on multi-row queries while skipping non-additive ratios
     let sum_q = eng_a

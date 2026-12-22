@@ -86,7 +86,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "explain",
-            "description": "Single-shot top drivers, YoY variance (compare_filters), or blank root-cause. Omit model to auto-route certified KPIs/synonyms directly.",
+            "description": "1-shot top drivers (+other_dimensions), YoY variance (compare_filters), or blank root-cause (+valid_values). Omit model to auto-route certified KPIs/synonyms.",
             "annotations": readonly_annotations("Explain Metric", true),
             "inputSchema": {
                 "type": "object",

@@ -599,10 +599,8 @@ impl RouterEngine {
                 .map(String::as_str)
                 .chain(filters.iter().map(|f| f.column.as_str()))
             {
-                if let Ok((t, c)) = split_table_column(col_spec) {
-                    if resolve_schema_column(m, &t, &c).is_err() {
-                        col_mismatch += 1;
-                    }
+                if resolve_column_spec(m, col_spec).is_err() {
+                    col_mismatch += 1;
                 }
             }
 
@@ -1797,44 +1795,40 @@ impl RouterEngine {
                 }
             }
 
-            // Pre-flight validate & case-canonicalize group_by and filter columns so fuzzy dim_cache lookups and DAX always match exact schema casing
+            // Pre-flight validate & case-canonicalize group_by and filter columns (supports Table[Column]
+            // as well as unambiguous bare column or 'Table Column' shorthand) so fuzzy dim_cache lookups
+            // and DAX always match exact schema casing with 0 wasted Fabric HTTP calls
             for g in &mut spec.group_by {
-                if let Ok((gt, gc)) = split_table_column(g) {
-                    match resolve_schema_column(&schema, &gt, &gc) {
-                        Ok((ct, cc)) => *g = format!("{ct}[{cc}]"),
-                        Err(e) => {
-                            return json!({
-                                "ok": false,
-                                "model": schema.model_name,
-                                "error": e.to_string(),
-                                "elapsed_ms": elapsed_ms(t0),
-                            });
-                        }
+                match resolve_column_spec(&schema, g) {
+                    Ok((ct, cc)) => *g = format!("{ct}[{cc}]"),
+                    Err(e) => {
+                        return json!({
+                            "ok": false,
+                            "model": schema.model_name,
+                            "error": e.to_string(),
+                            "elapsed_ms": elapsed_ms(t0),
+                        });
                     }
                 }
             }
             for f in &mut spec.filters {
-                if let Ok((ft, fc)) = split_table_column(&f.column) {
-                    match resolve_schema_column(&schema, &ft, &fc) {
-                        Ok((ct, cc)) => f.column = format!("{ct}[{cc}]"),
-                        Err(e) => {
-                            return json!({
-                                "ok": false,
-                                "model": schema.model_name,
-                                "error": e.to_string(),
-                                "elapsed_ms": elapsed_ms(t0),
-                            });
-                        }
+                match resolve_column_spec(&schema, &f.column) {
+                    Ok((ct, cc)) => f.column = format!("{ct}[{cc}]"),
+                    Err(e) => {
+                        return json!({
+                            "ok": false,
+                            "model": schema.model_name,
+                            "error": e.to_string(),
+                            "elapsed_ms": elapsed_ms(t0),
+                        });
                     }
                 }
             }
             if let Some(sb) = spec.sort_by.as_mut() {
-                if let Ok((st, sc)) = split_table_column(sb) {
-                    if let Ok((ct, cc)) = resolve_schema_column(&schema, &st, &sc) {
-                        *sb = format!("{ct}[{cc}]");
-                    }
-                } else if let Some(exact) = self.resolve_measure_name(&schema, sb).await {
+                if let Some(exact) = self.resolve_measure_name(&schema, sb).await {
                     *sb = exact;
+                } else if let Ok((ct, cc)) = resolve_column_spec(&schema, sb) {
+                    *sb = format!("{ct}[{cc}]");
                 }
             }
 
@@ -2164,13 +2158,11 @@ impl RouterEngine {
 
         // Pre-flight validate & case-canonicalize filters, compare_filters, and decompose_by (0 wasted HTTP calls on typos)
         for f in filters.iter_mut().chain(compare_filters.iter_mut()) {
-            let (ft, fc) = split_table_column(&f.column)?;
-            let (ct, cc) = resolve_schema_column(&schema, &ft, &fc)?;
+            let (ct, cc) = resolve_column_spec(&schema, &f.column)?;
             f.column = format!("{ct}[{cc}]");
         }
         let canon_decompose = if let Some(col) = decompose_by.map(str::trim).filter(|s| !s.is_empty()) {
-            let (dt, dc) = split_table_column(col)?;
-            let (ct, cc) = resolve_schema_column(&schema, &dt, &dc)?;
+            let (ct, cc) = resolve_column_spec(&schema, col)?;
             Some(format!("{}[{}]", quote_table(&ct), cc))
         } else {
             None
@@ -2328,6 +2320,30 @@ impl RouterEngine {
                         "unfiltered_value": base_val,
                         "finding": finding,
                     }));
+                }
+            }
+            // Enrich culprit_filters with up to 12 real valid_values in parallel (from user-scoped cache or 1 fast peek)
+            // so AI agents never need an extra turn calling `peek` to explain valid spellings!
+            if !culprit_filters.is_empty() {
+                let peek_futs = culprit_filters.iter().enumerate().map(|(i, cf)| {
+                    let col = cf["column"].as_str().unwrap_or("").to_string();
+                    let mname = schema.model_name.clone();
+                    async move {
+                        let vals = if let Ok((t, c)) = split_table_column(&col) {
+                            self.peek(&mname, &t, &c, None, 12)
+                                .await
+                                .ok()
+                                .and_then(|p| p.get("values").cloned())
+                        } else {
+                            None
+                        };
+                        (i, vals)
+                    }
+                });
+                for (i, vals_opt) in join_all(peek_futs).await {
+                    if let Some(vals) = vals_opt {
+                        culprit_filters[i]["valid_values"] = vals;
+                    }
                 }
             }
             checks.push(json!({
@@ -2552,6 +2568,7 @@ impl RouterEngine {
             let mut best_abs_cov = -1.0f64;
             let mut best_drivers: Vec<Value> = Vec::new();
             let mut alternatives: Vec<String> = Vec::new();
+            let mut all_dims: Vec<(f64, String, Vec<Value>)> = Vec::new();
 
             for (dim, rc, rp) in var_results {
                 if !rc["ok"].as_bool().unwrap_or(false) && !rp["ok"].as_bool().unwrap_or(false) {
@@ -2607,15 +2624,32 @@ impl RouterEngine {
                 let top_sum: f64 = rows_v.iter().take(k).map(|x| x.0).sum();
                 let cov = top_sum / total_delta.abs().max(1.0)
                     + if rows_v.len() >= 2 && rows_v.len() <= 12 { 0.2 } else { 0.0 };
+                let top_rows: Vec<Value> = rows_v.into_iter().take(k).map(|x| x.1).collect();
                 alternatives.push(dim.clone());
+                all_dims.push((cov, dim.clone(), top_rows.clone()));
                 if cov > best_abs_cov {
                     best_abs_cov = cov;
                     best_dim = dim;
-                    best_drivers = rows_v.into_iter().take(k).map(|x| x.1).collect();
+                    best_drivers = top_rows;
                 }
             }
             alternatives.retain(|d| d != &best_dim);
+            all_dims.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            let other_dimensions: Vec<Value> = all_dims
+                .into_iter()
+                .filter(|(_, d, _)| d != &best_dim)
+                .take(3)
+                .map(|(_, d, rs)| json!({ "dimension": d, "top_rows": rs.into_iter().take(3).collect::<Vec<_>>() }))
+                .collect();
 
+            let mut vd = json!({
+                "dimension": best_dim,
+                "rows": best_drivers,
+                "alternatives": alternatives,
+            });
+            if !other_dimensions.is_empty() {
+                vd["other_dimensions"] = json!(other_dimensions);
+            }
             return Ok(attach_route(json!({
                 "model": schema.model_name,
                 "measure": measure.name,
@@ -2625,11 +2659,7 @@ impl RouterEngine {
                 "previous_value": prev_val,
                 "delta": (total_delta * 100.0).round() / 100.0,
                 "delta_pct": total_delta_pct,
-                "variance_drivers": {
-                    "dimension": best_dim,
-                    "rows": best_drivers,
-                    "alternatives": alternatives,
-                },
+                "variance_drivers": vd,
                 "elapsed_ms": elapsed_ms(t0),
             })));
         }
@@ -2656,6 +2686,7 @@ impl RouterEngine {
         let mut best_score = -1.0f64;
         let mut best_rows: Vec<Value> = Vec::new();
         let mut alternatives: Vec<String> = Vec::new();
+        let mut all_dims: Vec<(f64, String, Vec<Value>)> = Vec::new();
 
         for (dim, res) in fan_results {
             if !res["ok"].as_bool().unwrap_or(false) {
@@ -2716,6 +2747,7 @@ impl RouterEngine {
             };
             let score = coverage + if rows.len() >= 2 && rows.len() <= 10 { 0.2 } else { 0.0 };
             alternatives.push(dim.clone());
+            all_dims.push((score, dim.clone(), formatted.clone()));
             if score > best_score {
                 best_score = score;
                 best_dim = dim;
@@ -2723,18 +2755,29 @@ impl RouterEngine {
             }
         }
         alternatives.retain(|d| d != &best_dim);
+        all_dims.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let other_dimensions: Vec<Value> = all_dims
+            .into_iter()
+            .filter(|(_, d, _)| d != &best_dim)
+            .take(3)
+            .map(|(_, d, rs)| json!({ "dimension": d, "top_rows": rs.into_iter().take(3).collect::<Vec<_>>() }))
+            .collect();
 
+        let mut contrib = json!({
+            "dimension": best_dim,
+            "rows": best_rows,
+            "alternatives": alternatives,
+        });
+        if !other_dimensions.is_empty() {
+            contrib["other_dimensions"] = json!(other_dimensions);
+        }
         Ok(attach_route(json!({
             "model": schema.model_name,
             "measure": measure.name,
             "expression": measure.expression,
             "additive": true,
             "value": cell_val,
-            "contributors": {
-                "dimension": best_dim,
-                "rows": best_rows,
-                "alternatives": alternatives,
-            },
+            "contributors": contrib,
             "elapsed_ms": elapsed_ms(t0),
         })))
     }
@@ -2926,6 +2969,66 @@ impl RouterEngine {
         res["elapsed_ms"] = json!(elapsed_ms(t0));
         Ok(res)
     }
+}
+
+/// Resolve `Table[Column]`, `'Table'[Column]`, `Table.Column`, `Table Column`, or an unambiguous
+/// bare column name (`Year` -> `Date[Year]`) against `schema`, preventing unnecessary `discover` turns.
+fn resolve_column_spec(schema: &ModelSchema, spec: &str) -> Result<(String, String)> {
+    let trimmed = spec.trim();
+    if trimmed.contains('[') {
+        let (t, c) = split_table_column(trimmed)?;
+        return resolve_schema_column(schema, &t, &c);
+    }
+    if schema.columns.is_empty() {
+        bail!("Column '{spec}' must use Table[Column] format.");
+    }
+    let visible: Vec<&crate::fabric::ColumnMeta> = schema
+        .columns
+        .iter()
+        .filter(|c| !c.is_hidden && !c.name.starts_with("RowNumber-"))
+        .collect();
+    // 1. Exact `Table.Column` or `Table Column` match
+    let combined_hits: Vec<(&str, &str)> = visible
+        .iter()
+        .filter(|c| {
+            let dot = format!("{}.{}", c.table, c.name);
+            let sp = format!("{} {}", c.table, c.name);
+            dot.eq_ignore_ascii_case(trimmed) || sp.eq_ignore_ascii_case(trimmed)
+        })
+        .map(|c| (c.table.as_str(), c.name.as_str()))
+        .collect();
+    if combined_hits.len() == 1 {
+        return Ok((combined_hits[0].0.to_string(), combined_hits[0].1.to_string()));
+    }
+    // 2. Unambiguous bare column name (`Year` -> `Date[Year]`, `Category` -> `Product[Category]`)
+    let bare_hits: Vec<(&str, &str)> = visible
+        .iter()
+        .filter(|c| c.name.eq_ignore_ascii_case(trimmed))
+        .map(|c| (c.table.as_str(), c.name.as_str()))
+        .collect();
+    if bare_hits.len() == 1 {
+        return Ok((bare_hits[0].0.to_string(), bare_hits[0].1.to_string()));
+    }
+    if bare_hits.len() > 1 {
+        let opts: Vec<String> = bare_hits
+            .iter()
+            .map(|(t, c)| format!("{}[{c}]", quote_table(t)))
+            .collect();
+        bail!(
+            "Column '{trimmed}' is ambiguous in '{}': specify one of {}.",
+            schema.model_name,
+            opts.join(", ")
+        );
+    }
+    let avail: Vec<String> = visible
+        .iter()
+        .map(|c| format!("{}[{}]", c.table, c.name))
+        .collect();
+    let avail_refs: Vec<&str> = avail.iter().map(String::as_str).collect();
+    bail!(
+        "{}",
+        format_not_found("Column", trimmed, &schema.model_name, &avail_refs)
+    )
 }
 
 fn resolve_schema_column(schema: &ModelSchema, table: &str, column: &str) -> Result<(String, String)> {

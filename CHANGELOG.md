@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.4.2 (2026-12-22)
+
+- Enriched `explain` blank-cell `culprit_filters` with inline `valid_values` (fetched in parallel from user-scoped cache or 1 bounded peek) so AI agents diagnose empty cells and list real valid spellings without an extra `peek` turn (`Q07` dropped from `6` -> `2` turns and `-49%` cost).
+- Returned compact `other_dimensions` top drivers inside `explain` (both YoY `variance_drivers` and single-period `contributors`) from candidate dimensions already queried in parallel (`0` extra Fabric HTTP calls), cutting follow-up `explain` calls.
+- Added unambiguous column shorthand resolution (`resolve_column_spec`) in `query` and `explain` supporting `Table[Column]`, `Table.Column`, `Table Column`, and unique bare column names (`Year` -> `Date[Year]`) while failing fast with exact disambiguation when multiple tables share a column name.
+- Live 14-question Microsoft Fabric AI benchmark improvement vs `v1.4.1`: held `14 / 14` (`0` harmful errors) while cutting total AI turns `-10.2%` (`49` -> `44`, `40%` fewer than 2-tool IQ), median latency to `7.20 s` (`2.63x` faster than IQ), and total LLM cost to `$0.657` (`13.4%` cheaper than IQ).
+
 ## v1.4.1 (2026-12-22)
 
 - Cut MCP response token usage by over `50%` by removing the duplicate `structuredContent` copy in `tools/call` and compacting `tools/list` (`4,297` -> `3,699` bytes) and `discover(query)` (`-74%` on live 4-model workspaces by capping `matches` to top `8`, `ontology_matches` to top `5` without raw UUID arrays, and truncating verbose descriptions).
