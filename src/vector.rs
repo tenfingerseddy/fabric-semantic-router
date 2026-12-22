@@ -104,6 +104,12 @@ struct CompiledColumn {
     name: String,
     table: String,
     is_date: bool,
+    is_surrogate_key: bool,
+    is_primary_date: bool,
+    is_canonical_date: bool,
+    is_year_col: bool,
+    is_quarter_col: bool,
+    is_month_col: bool,
     description: String,
     vec: [i8; SPOTLIGHT_DIMS],
     phrases: Vec<Vec<String>>,
@@ -266,12 +272,113 @@ pub fn dot_i8(a: &[i8; SPOTLIGHT_DIMS], b: &[i8; SPOTLIGHT_DIMS]) -> i32 {
     sum
 }
 
+fn is_surrogate_key_col(name: &str, is_key: bool) -> bool {
+    if is_key {
+        return true;
+    }
+    let nl = name.trim().to_lowercase();
+    nl.ends_with("key")
+        || nl.ends_with("_id")
+        || nl.ends_with(" id")
+        || (nl.ends_with("id")
+            && nl.len() > 2
+            && !matches!(nl.as_str(), "paid" | "valid" | "void" | "solid" | "liquid" | "rapid" | "grid"))
+}
+
+fn is_date_table_name(table: &str) -> bool {
+    let tl = table.trim().to_lowercase();
+    tl == "date"
+        || tl == "dates"
+        || tl == "calendar"
+        || tl.contains("calendar")
+        || tl.ends_with("date")
+        || tl.ends_with("dates")
+}
+
 fn is_date_col(name: &str, table: &str, data_type: &str) -> bool {
+    if is_surrogate_key_col(name, false) {
+        return false;
+    }
     let dt = data_type.to_lowercase();
     dt == "date"
         || dt == "datetime"
-        || table.eq_ignore_ascii_case("date")
+        || is_date_table_name(table)
         || tokenize(name).iter().any(|t| DATE_NAMES.contains(&t.as_str()))
+}
+
+struct TemporalIntent {
+    year: bool,
+    quarter: bool,
+    month: bool,
+    any_date: bool,
+}
+
+fn detect_temporal_intent(q_tokens: &[String]) -> TemporalIntent {
+    let mut year = false;
+    let mut quarter = false;
+    let mut month = false;
+    let mut any_date = false;
+    for tok in q_tokens {
+        let t = tok.as_str();
+        if t.len() == 4 && t.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(n) = t.parse::<u16>() {
+                if (1990..=2099).contains(&n) {
+                    year = true;
+                    any_date = true;
+                }
+            }
+        }
+        if matches!(t, "yoy" | "year" | "annual" | "fy" | "ytd" | "q1" | "q2" | "q3" | "q4" | "quarter" | "quarterly") {
+            year = true;
+            any_date = true;
+        }
+        if matches!(t, "q1" | "q2" | "q3" | "q4" | "quarter" | "quarterly" | "qtd") {
+            quarter = true;
+            any_date = true;
+        }
+        if matches!(
+            t,
+            "month"
+                | "monthly"
+                | "mom"
+                | "mtd"
+                | "jan"
+                | "feb"
+                | "mar"
+                | "apr"
+                | "may"
+                | "jun"
+                | "jul"
+                | "aug"
+                | "sep"
+                | "oct"
+                | "nov"
+                | "dec"
+                | "january"
+                | "february"
+                | "march"
+                | "april"
+                | "june"
+                | "july"
+                | "august"
+                | "september"
+                | "october"
+                | "november"
+                | "december"
+        ) {
+            month = true;
+            any_date = true;
+        }
+        if matches!(t, "date" | "daily" | "week" | "weekly" | "between" | "since" | "trend" | "period" | "compare") {
+            any_date = true;
+        }
+    }
+    TemporalIntent {
+        year,
+        quarter,
+        month,
+        any_date,
+    }
 }
 
 fn has_phrase(q_tokens: &[String], phrase: &[String]) -> bool {
@@ -377,6 +484,12 @@ pub fn overlay_fingerprint(ont: Option<&VirtualOntology>) -> u64 {
         h ^= 0xff;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     };
+    for om in &o.models {
+        mix(&om.model_id);
+        if let Some(dc) = &om.default_date_column {
+            mix(dc);
+        }
+    }
     for m in &o.metrics {
         mix(&m.id);
         mix(&m.name);
@@ -433,6 +546,14 @@ impl CompiledSpotlight {
             });
         }
 
+        let default_date_col = ont.and_then(|o| {
+            o.models
+                .iter()
+                .find(|om| om.model_id.eq_ignore_ascii_case(&schema.model_id))
+                .and_then(|om| om.default_date_column.as_ref())
+                .map(|s| s.replace('\'', "").trim().to_lowercase())
+        });
+
         let mut columns = Vec::new();
         let mut seen_c = HashSet::new();
         for c in &schema.columns {
@@ -440,20 +561,53 @@ impl CompiledSpotlight {
                 continue;
             }
             let cid = format!("{}[{}]", c.table, c.name);
-            if !seen_c.insert(cid.to_lowercase()) {
+            let cid_lower = cid.to_lowercase();
+            if !seen_c.insert(cid_lower.clone()) {
                 continue;
             }
             let desc: String = c.description.trim().chars().take(MAX_DESCRIPTION).collect();
-            let syns = syn_by_col.remove(&cid.to_lowercase()).unwrap_or_default();
+            let syns = syn_by_col.remove(&cid_lower).unwrap_or_default();
             let vec = encode_field(&c.name, &syns, &c.table, &desc);
             let (phrases, words, table_tokens) = precompute_field_tokens(&c.name, &syns, &c.table);
             let char_len = cid.len() + c.data_type.len() + desc.len() + 20;
             full_chars += char_len;
+            let nl = c.name.trim().to_lowercase();
+            let dt = c.data_type.trim().to_lowercase();
+            let is_surrogate_key = is_surrogate_key_col(&c.name, c.is_key);
+            let is_date_tbl = is_date_table_name(&c.table);
+            let is_default_date = default_date_col.as_deref() == Some(cid_lower.as_str());
+            let is_primary_date = !is_surrogate_key
+                && (is_default_date
+                    || (is_date_tbl && matches!(nl.as_str(), "date" | "full date" | "fulldate" | "calendar date")));
+            let is_canonical_date = !is_surrogate_key
+                && (is_primary_date
+                    || (is_date_tbl && (dt == "date" || dt == "datetime")));
+            let is_year_col = !is_surrogate_key
+                && is_date_tbl
+                && matches!(
+                    nl.as_str(),
+                    "year" | "calendaryear" | "calendar year" | "calendar_year" | "fiscalyear" | "fiscal year" | "fiscal_year"
+                );
+            let is_quarter_col = !is_surrogate_key
+                && is_date_tbl
+                && (nl.contains("quarter") || nl == "qtr");
+            let is_month_col = !is_surrogate_key
+                && is_date_tbl
+                && matches!(
+                    nl.as_str(),
+                    "month" | "monthname" | "month name" | "month_name" | "yearmonth" | "year month" | "year_month"
+                );
             columns.push(CompiledColumn {
                 id: cid,
                 name: c.name.clone(),
                 table: c.table.clone(),
-                is_date: is_date_col(&c.name, &c.table, &c.data_type),
+                is_date: !is_surrogate_key && is_date_col(&c.name, &c.table, &c.data_type),
+                is_surrogate_key,
+                is_primary_date,
+                is_canonical_date,
+                is_year_col,
+                is_quarter_col,
+                is_month_col,
                 description: desc,
                 vec,
                 phrases,
@@ -509,42 +663,104 @@ impl CompiledSpotlight {
             .collect();
         m_scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
 
-        let mut c_scored: Vec<(usize, f64)> = self
+        let temporal = detect_temporal_intent(&q_tokens);
+        let mut raw_col_top: f64 = 0.0;
+        let mut c_scored: Vec<(usize, f64, f64)> = self
             .columns
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                (
-                    i,
-                    score_compiled_field(
-                        &c.vec,
-                        &c.phrases,
-                        &c.words,
-                        &c.table_tokens,
-                        &q_vec,
-                        &q_tokens,
-                        &q_set,
-                    ),
-                )
+                let raw = score_compiled_field(
+                    &c.vec,
+                    &c.phrases,
+                    &c.words,
+                    &c.table_tokens,
+                    &q_vec,
+                    &q_tokens,
+                    &q_set,
+                );
+                if raw > raw_col_top {
+                    raw_col_top = raw;
+                }
+                let mut rank_sc = raw;
+                if c.is_surrogate_key && !c.words.iter().any(|w| q_set.contains(w.as_str())) {
+                    rank_sc *= 0.25;
+                }
+                if temporal.year && c.is_year_col {
+                    rank_sc += 0.65;
+                }
+                if temporal.any_date && c.is_primary_date {
+                    rank_sc += 0.60;
+                } else if temporal.any_date && c.is_canonical_date {
+                    rank_sc += 0.45;
+                }
+                if temporal.quarter && c.is_quarter_col {
+                    rank_sc += 0.45;
+                }
+                if temporal.month && c.is_month_col {
+                    rank_sc += 0.45;
+                }
+                (i, rank_sc, raw)
             })
             .collect();
-        c_scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+        c_scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
 
         let raw_top = m_scored
             .first()
             .map(|(_, s)| *s)
             .unwrap_or(0.0)
-            .max(c_scored.first().map(|(_, s)| *s).unwrap_or(0.0));
+            .max(raw_col_top);
         let top_score = (raw_top.max(0.0) * 1000.0).round() / 1000.0;
 
         let kept_m_idx: Vec<usize> = m_scored.iter().take(top_measures).map(|(i, _)| *i).collect();
-        let mut kept_c_idx: Vec<usize> = c_scored.iter().take(top_columns).map(|(i, _)| *i).collect();
+        let per_table_cap = if top_columns >= 6 { (top_columns / 2).max(4) } else { top_columns };
+        let mut kept_c_idx: Vec<usize> = Vec::with_capacity(top_columns + 2);
+        let mut table_counts: HashMap<&str, usize> = HashMap::new();
+        for &(i, _, _) in &c_scored {
+            if kept_c_idx.len() >= top_columns {
+                break;
+            }
+            let tbl = self.columns[i].table.as_str();
+            let cnt = table_counts.entry(tbl).or_insert(0);
+            if *cnt < per_table_cap {
+                *cnt += 1;
+                kept_c_idx.push(i);
+            }
+        }
+        if kept_c_idx.len() < top_columns {
+            for &(i, _, _) in &c_scored {
+                if kept_c_idx.len() >= top_columns {
+                    break;
+                }
+                if !kept_c_idx.contains(&i) {
+                    kept_c_idx.push(i);
+                }
+            }
+        }
 
-        let mut date_axis: Option<String> = None;
-        if !kept_c_idx.iter().any(|&i| self.columns[i].is_date) {
-            if let Some((di, _)) = c_scored.iter().find(|(i, _)| self.columns[*i].is_date) {
-                kept_c_idx.push(*di);
-                date_axis = Some(self.columns[*di].id.clone());
+        // Preserve canonical Date dimension axis (never a surrogate *Key column when a real Date axis exists)
+        let best_date_idx = c_scored
+            .iter()
+            .find(|(i, _, _)| self.columns[*i].is_primary_date)
+            .or_else(|| c_scored.iter().find(|(i, _, _)| self.columns[*i].is_canonical_date))
+            .or_else(|| c_scored.iter().find(|(i, _, _)| self.columns[*i].is_year_col))
+            .or_else(|| c_scored.iter().find(|(i, _, _)| self.columns[*i].is_date))
+            .map(|(i, _, _)| *i);
+        let date_axis: Option<String> = best_date_idx.map(|di| {
+            if !kept_c_idx.contains(&di) {
+                kept_c_idx.push(di);
+            }
+            self.columns[di].id.clone()
+        });
+        if temporal.year {
+            if let Some((yi, _, _)) = c_scored.iter().find(|(i, _, _)| self.columns[*i].is_year_col) {
+                if !kept_c_idx.contains(yi) {
+                    kept_c_idx.push(*yi);
+                }
             }
         }
 
@@ -569,8 +785,8 @@ impl CompiledSpotlight {
                 });
             }
         }
-        for &(i, sc) in c_scored.iter().take(6) {
-            if sc >= 0.28 {
+        for &(i, _, raw_sc) in c_scored.iter().take(6) {
+            if raw_sc >= 0.28 {
                 let c = &self.columns[i];
                 hits.push(SpotlightHit {
                     model_name: self.model_name.clone(),
@@ -579,7 +795,7 @@ impl CompiledSpotlight {
                     table_name: c.table.clone(),
                     object_name: c.name.clone(),
                     description: c.description.clone(),
-                    score: (sc * 1000.0).round() / 1000.0,
+                    score: (raw_sc * 1000.0).round() / 1000.0,
                 });
             }
         }

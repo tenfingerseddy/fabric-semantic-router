@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.4.5 (2026-12-23)
+
+- Fixed Vector Spotlight `discover(query)` column pruning and `date_axis` selection in `src/vector.rs`: excluded integer surrogate keys (`*Key`, `*Id`, `is_key`) from `is_date_col` and demoted unrequested surrogate keys (`0.25x`) so fact-table foreign keys like `Sales[OrderDateKey]` and `Sales[SalesLineKey]` never crowd out dimension columns or hijack `date_axis`.
+- Added zero-allocation temporal query intent detection (`2024`, `2025`, `YoY`, `Q1`-`Q4`, `YTD`, month names) in `CompiledSpotlight::prune` to surface `Date[Year]`, `Date[Date]`, `Date[Quarter]`, and `Date[Month]` on Turn 1 without inflating model-level `spotlight_score` on unrelated models.
+- Added a per-table column diversity cap during Spotlight pruning so a single fact table matching a query word cannot consume all 12 `columns_by_table` slots, preserving business dimensions (`Store[Region]`, `Product[Category]`, `Date[Year]`, `Date[Date]`) on Turn 1 while keeping `discover(query)` within the `4,500`-byte budget.
+- Included `default_date_column` in `overlay_fingerprint` so ontology date-axis edits invalidate cached Spotlight indices immediately.
+
 ## v1.4.4 (2026-12-23)
 
 - Surfaced live catalog discovery errors as `skipped_models` (`workspace`, `model`, `error`) in `discover` instead of silently swallowing failed models (for example paused or unsupported Direct Lake capacities) and returning an empty catalog.

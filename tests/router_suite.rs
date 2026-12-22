@@ -4393,4 +4393,79 @@ async fn regression_live_discover_and_explain_hardening() {
         exp["contributors"]["dimension"], "'Departments'[Department]",
         "single-period explain excludes Dates[Day Name] when business dimensions exist"
     );
+
+    // 5. Vector Spotlight temporal axis & surrogate-key demotion:
+    //    - Never picks Sales[OrderDateKey] as date_axis when Date[Date] exists
+    //    - Surfaces Date[Year] and Date[Date] on Turn 1 for "Net Sales 2025 2024"
+    //    - Does not let Sales[*Key] surrogate keys crowd out dimension columns
+    //    - Does not inflate unrelated model top_score on year queries
+    let sales_schema = ModelSchema {
+        workspace_id: "ws-1".into(),
+        workspace_name: "WS".into(),
+        model_id: "sm-sales-star".into(),
+        model_name: "Sales Star".into(),
+        refresh_gen: "g1".into(),
+        tables: vec![
+            TableMeta { name: "Sales".into(), description: "".into(), is_hidden: false },
+            TableMeta { name: "Date".into(), description: "".into(), is_hidden: false },
+            TableMeta { name: "Store".into(), description: "".into(), is_hidden: false },
+            TableMeta { name: "Product".into(), description: "".into(), is_hidden: false },
+        ],
+        columns: vec![
+            ColumnMeta { table: "Sales".into(), name: "SalesLineKey".into(), data_type: "Int64".into(), description: "".into(), is_hidden: false, is_key: true },
+            ColumnMeta { table: "Sales".into(), name: "OrderDateKey".into(), data_type: "Int64".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Sales".into(), name: "StoreKey".into(), data_type: "Int64".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Sales".into(), name: "ProductKey".into(), data_type: "Int64".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Sales".into(), name: "CustomerKey".into(), data_type: "Int64".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Sales".into(), name: "NetSalesAmount".into(), data_type: "Decimal".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Sales".into(), name: "UnitPrice".into(), data_type: "Decimal".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Sales".into(), name: "Quantity".into(), data_type: "Int64".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Sales".into(), name: "OrderNumber".into(), data_type: "String".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Date".into(), name: "Date".into(), data_type: "DateTime".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Date".into(), name: "Year".into(), data_type: "Int64".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Date".into(), name: "Quarter".into(), data_type: "String".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Store".into(), name: "Region".into(), data_type: "String".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Product".into(), name: "Category".into(), data_type: "String".into(), description: "".into(), is_hidden: false, is_key: false },
+        ],
+        measures: vec![MeasureMeta {
+            table: "Sales".into(),
+            name: "Net Sales".into(),
+            expression: "SUM(Sales[NetSalesAmount])".into(),
+            format_string: "".into(),
+            description: "".into(),
+            display_folder: "".into(),
+            is_hidden: false,
+            additive: true,
+        }],
+        relationships: vec![],
+    };
+    let (pruned_yoy, _) = prune_model_for_query(&sales_schema, None, "Net Sales 2025 2024", 6, 10);
+    assert_eq!(
+        pruned_yoy.date_axis.as_deref(),
+        Some("Date[Date]"),
+        "date_axis picks Date[Date], never surrogate Sales[OrderDateKey]"
+    );
+    assert!(
+        pruned_yoy.pruned_columns.iter().any(|c| c == "Date[Year]"),
+        "temporal query '2025 2024' keeps Date[Year] on Turn 1"
+    );
+    assert!(
+        pruned_yoy.pruned_columns.iter().any(|c| c == "Date[Date]"),
+        "temporal query '2025 2024' keeps Date[Date] on Turn 1"
+    );
+    let sales_col_cnt = pruned_yoy
+        .pruned_columns
+        .iter()
+        .filter(|c| c.starts_with("Sales["))
+        .count();
+    assert!(
+        sales_col_cnt <= 5,
+        "fact table columns capped by diversity limit so dimensions survive (got {sales_col_cnt})"
+    );
+    let (pruned_unrelated, _) = prune_model_for_query(&sales_schema, None, "patient wait time 2025", 6, 10);
+    assert!(
+        pruned_unrelated.top_score < 0.35,
+        "year token '2025' does not inflate unrelated model top_score (got {})",
+        pruned_unrelated.top_score
+    );
 }
