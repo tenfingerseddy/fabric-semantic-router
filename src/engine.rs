@@ -83,10 +83,18 @@ struct CachedOntologyEntry {
     checked_at: Instant,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SkippedModel {
+    pub workspace: String,
+    pub model: String,
+    pub error: String,
+}
+
 type OntologyCache =
     Arc<tokio::sync::RwLock<std::collections::HashMap<String, CachedOntologyEntry>>>;
 type SpotlightCacheKey = (String, String, String, u64);
 type SpotlightCache = Arc<tokio::sync::RwLock<std::collections::HashMap<SpotlightCacheKey, Arc<vector::CompiledSpotlight>>>>;
+type SkippedModelsCache = Arc<tokio::sync::RwLock<std::collections::HashMap<String, Vec<SkippedModel>>>>;
 
 #[derive(Clone)]
 pub struct RouterEngine {
@@ -96,6 +104,7 @@ pub struct RouterEngine {
     ontology_source: Option<OntologySource>,
     ontology_state: OntologyCache,
     spotlight_cache: SpotlightCache,
+    last_skipped: SkippedModelsCache,
 }
 
 impl RouterEngine {
@@ -111,6 +120,7 @@ impl RouterEngine {
             ontology_source: None,
             ontology_state: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             spotlight_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            last_skipped: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
         }
     }
 
@@ -135,6 +145,7 @@ impl RouterEngine {
             ontology_source: self.ontology_source.clone(),
             ontology_state: self.ontology_state.clone(),
             spotlight_cache: self.spotlight_cache.clone(),
+            last_skipped: self.last_skipped.clone(),
         }
     }
 
@@ -402,15 +413,28 @@ impl RouterEngine {
 
     pub async fn ensure_catalog(&self, force_refresh: bool, ws_override: Option<&str>) -> Result<Vec<ModelSchema>> {
         let user_hash = self.fabric.auth().user_hash().await?;
+        let ws_filter = ws_override.or(self.workspace_filter.as_deref());
         if !force_refresh {
             let cached = self.cache.load_models(&user_hash)?;
-            if !cached.is_empty() {
-                return Ok(filter_by_ws(cached, ws_override.or(self.workspace_filter.as_deref())));
+            let filtered = filter_by_ws(cached.clone(), ws_filter);
+            if !filtered.is_empty() || (ws_filter.is_none() && !cached.is_empty()) {
+                return Ok(filtered);
+            }
+            if ws_filter.is_some() {
+                let has_skipped = self
+                    .last_skipped
+                    .read()
+                    .await
+                    .get(&user_hash)
+                    .map(|list| list.iter().any(|s| ws_name_matches(&s.workspace, ws_filter)))
+                    .unwrap_or(false);
+                if has_skipped {
+                    return Ok(filtered);
+                }
             }
         }
 
         let all_ws = self.fabric.list_workspaces().await?;
-        let ws_filter = ws_override.or(self.workspace_filter.as_deref());
         let workspaces: Vec<_> = all_ws
             .into_iter()
             .filter(|w| match ws_filter {
@@ -424,26 +448,63 @@ impl RouterEngine {
 
         // Fetch model lists across matching workspaces with bounded concurrency (max 8 in-flight)
         let mut model_refs = Vec::new();
+        let mut skipped: Vec<SkippedModel> = Vec::new();
         let ws_results: Vec<_> = stream::iter(workspaces)
-            .map(|w| async move { self.fabric.list_semantic_models(&w).await })
+            .map(|w| async move {
+                let res = self.fabric.list_semantic_models(&w).await;
+                (w, res)
+            })
             .buffer_unordered(8)
             .collect()
             .await;
-        for ms in ws_results.into_iter().flatten() {
-            model_refs.extend(ms);
+        for (w, res) in ws_results {
+            match res {
+                Ok(ms) => model_refs.extend(ms),
+                Err(e) => skipped.push(SkippedModel {
+                    workspace: w.display_name,
+                    model: "(workspace)".to_string(),
+                    error: compact_error_line(&e),
+                }),
+            }
         }
 
         // Fetch live INFO.VIEW.* schemas with bounded concurrency (max 8 models in-flight)
         // so 50+ model enterprise tenants stay fast without triggering Power BI HTTP 429 storms
         let schema_results: Vec<_> = stream::iter(model_refs)
-            .map(|m| async move { self.fabric.fetch_model_schema(&m).await })
+            .map(|m| async move {
+                let res = self.fabric.fetch_model_schema(&m).await;
+                (m, res)
+            })
             .buffer_unordered(8)
             .collect()
             .await;
         let mut schemas = Vec::new();
-        for schema in schema_results.into_iter().flatten() {
-            let _ = self.cache.upsert_model(&user_hash, &schema);
-            schemas.push(schema);
+        for (m, res) in schema_results {
+            match res {
+                Ok(schema) => {
+                    let _ = self.cache.upsert_model(&user_hash, &schema);
+                    schemas.push(schema);
+                }
+                Err(e) => skipped.push(SkippedModel {
+                    workspace: m.workspace_name,
+                    model: m.display_name,
+                    error: compact_error_line(&e),
+                }),
+            }
+        }
+        skipped.sort_by(|a, b| (&a.workspace, &a.model).cmp(&(&b.workspace, &b.model)));
+        {
+            let mut guard = self.last_skipped.write().await;
+            let entry = guard.entry(user_hash.clone()).or_default();
+            if ws_filter.is_some() {
+                entry.retain(|s| !ws_name_matches(&s.workspace, ws_filter));
+                entry.extend(skipped);
+            } else {
+                *entry = skipped;
+            }
+            if entry.is_empty() {
+                guard.remove(&user_hash);
+            }
         }
         // Prune deleted or revoked models from this user's local catalog/FTS5/cache on live refresh
         let active_ids: Vec<String> = schemas.iter().map(|s| s.model_id.clone()).collect();
@@ -794,23 +855,36 @@ impl RouterEngine {
                 out
             }
         };
+        let allowed_models: std::collections::HashSet<(String, String)> = display_models
+            .iter()
+            .map(|m| (m.workspace_name.to_lowercase(), m.model_name.to_lowercase()))
+            .collect();
         let mut hits: Vec<Value> = if let Some(q) = query_clean {
-            self.cache
-                .search_fts(&user_hash, q, 8)?
-                .into_iter()
-                .map(|h| {
-                    let mut obj = json!({
-                        "model_name": h.model_name,
-                        "object_kind": h.object_kind,
-                        "table_name": h.table_name,
-                        "object_name": h.object_name,
-                    });
-                    if !h.description.trim().is_empty() {
-                        obj["description"] = json!(compact_desc(&h.description));
-                    }
-                    obj
-                })
-                .collect()
+            if allowed_models.is_empty() {
+                Vec::new()
+            } else {
+                self.cache
+                    .search_fts(&user_hash, q, 32)?
+                    .into_iter()
+                    .filter(|h| {
+                        allowed_models
+                            .contains(&(h.workspace_name.to_lowercase(), h.model_name.to_lowercase()))
+                    })
+                    .take(8)
+                    .map(|h| {
+                        let mut obj = json!({
+                            "model_name": h.model_name,
+                            "object_kind": h.object_kind,
+                            "table_name": h.table_name,
+                            "object_name": h.object_name,
+                        });
+                        if !h.description.trim().is_empty() {
+                            obj["description"] = json!(compact_desc(&h.description));
+                        }
+                        obj
+                    })
+                    .collect()
+            }
         } else {
             Vec::new()
         };
@@ -925,9 +999,18 @@ impl RouterEngine {
         }
 
         let include_cols = model_needle.is_some() || query_clean.is_some() || display_models.len() == 1;
+        let multi_unfiltered =
+            query_clean.is_none() && model_needle.is_none() && display_models.len() > 1;
+        let measure_preview_cap: Option<usize> = if multi_unfiltered { Some(15) } else { None };
+        let top_model_score = display_models
+            .first()
+            .and_then(|m| pruned_by_model.get(&m.model_id))
+            .map(|p| p.top_score)
+            .unwrap_or(0.0);
         let compact_models: Vec<Value> = display_models
             .iter()
-            .map(|m| {
+            .enumerate()
+            .map(|(idx, m)| {
                 let om_opt = overlay
                     .as_ref()
                     .and_then(|o| o.models.iter().find(|om| om.model_id.eq_ignore_ascii_case(&m.model_id)));
@@ -938,6 +1021,25 @@ impl RouterEngine {
                     .filter(|t| !t.is_hidden)
                     .map(|t| t.name.as_str())
                     .collect();
+                let total_visible_measures = m.measures.iter().filter(|x| !x.is_hidden).count();
+                let m_score = pruned_opt.map(|p| p.top_score).unwrap_or(0.0);
+                let is_low_relevance_stub = query_clean.is_some()
+                    && display_models.len() > 3
+                    && (idx >= 3 || (idx > 0 && top_model_score > 0.0 && m_score < top_model_score * 0.25));
+                if is_low_relevance_stub {
+                    let mut stub = json!({
+                        "model": m.model_name,
+                        "workspace": m.workspace_name,
+                        "tables": visible_tables,
+                        "measure_count": total_visible_measures,
+                        "relationship_count": m.relationships.len(),
+                        "spotlight_score": m_score,
+                    });
+                    if let Some(om) = om_opt {
+                        stub["status"] = json!(om.status);
+                    }
+                    return stub;
+                }
                 let mut cols_by_table: std::collections::BTreeMap<String, Vec<String>> =
                     std::collections::BTreeMap::new();
                 if include_cols {
@@ -962,7 +1064,7 @@ impl RouterEngine {
                 let pruned_m_set: Option<std::collections::HashSet<String>> = pruned_opt.map(|p| {
                     p.pruned_measures.iter().map(|s| s.to_lowercase()).collect()
                 });
-                let visible_measures: Vec<Value> = m
+                let mut visible_measures: Vec<Value> = m
                     .measures
                     .iter()
                     .filter(|x| {
@@ -995,15 +1097,28 @@ impl RouterEngine {
                         mobj
                     })
                     .collect();
+                let mut measures_truncated = false;
+                let measure_count = if let Some(cap) = measure_preview_cap {
+                    if visible_measures.len() > cap {
+                        visible_measures.truncate(cap);
+                        measures_truncated = true;
+                    }
+                    total_visible_measures
+                } else {
+                    visible_measures.len()
+                };
                 let mut item = json!({
                     "model": m.model_name,
                     "workspace": m.workspace_name,
                     "refresh_gen": m.refresh_gen,
                     "tables": visible_tables,
-                    "measure_count": visible_measures.len(),
+                    "measure_count": measure_count,
                     "measures": visible_measures,
                     "relationship_count": m.relationships.len(),
                 });
+                if measures_truncated {
+                    item["measures_truncated"] = json!(true);
+                }
                 if !cols_by_table.is_empty() {
                     item["columns_by_table"] = json!(cols_by_table);
                 }
@@ -1025,12 +1140,35 @@ impl RouterEngine {
             })
             .collect();
 
+        let ws_filter = workspace.or(self.workspace_filter.as_deref());
+        let skipped_models: Vec<SkippedModel> = self
+            .last_skipped
+            .read()
+            .await
+            .get(&user_hash)
+            .map(|list| {
+                list.iter()
+                    .filter(|s| {
+                        ws_name_matches(&s.workspace, ws_filter)
+                            && match &model_needle {
+                                Some(n) => s.model.to_lowercase().contains(n),
+                                None => true,
+                            }
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let mut out = json!({
             "model_count": compact_models.len(),
             "ontology_loaded": overlay.is_some(),
             "models": compact_models,
             "elapsed_ms": elapsed_ms(t0),
         });
+        if !skipped_models.is_empty() {
+            out["skipped_models"] = json!(skipped_models);
+        }
         if !hits.is_empty() {
             out["matches"] = json!(hits);
         }
@@ -2463,7 +2601,8 @@ impl RouterEngine {
                 })
                 .filter_map(|c| {
                     let col = format!("{}[{}]", quote_table(&c.table), c.name);
-                    if (overlay_semi_additive_time || !compare_filters.is_empty()) && is_time_column(&schema, &col) {
+                    let is_time = is_time_column(&schema, &col);
+                    if (overlay_semi_additive_time || !compare_filters.is_empty()) && is_time {
                         return None;
                     }
                     if !check_reachability(&schema, std::slice::from_ref(&measure.name), std::slice::from_ref(&col)).is_empty() {
@@ -2471,13 +2610,17 @@ impl RouterEngine {
                     }
                     let nl = c.name.to_lowercase();
                     let is_dim = !c.table.eq_ignore_ascii_case(&measure.table);
-                    let is_primary_exec = matches!(nl.as_str(), "region" | "category" | "segment");
+                    let is_primary_exec = matches!(nl.as_str(), "region" | "category" | "segment" | "department")
+                        || nl.ends_with(" category")
+                        || nl.ends_with("_category")
+                        || nl.ends_with(" region")
+                        || nl.ends_with(" segment")
+                        || nl.ends_with(" department");
                     let is_secondary_exec = matches!(
                         nl.as_str(),
                         "channel"
                             | "country"
                             | "state"
-                            | "department"
                             | "brand"
                             | "subcategory"
                             | "division"
@@ -2485,20 +2628,50 @@ impl RouterEngine {
                             | "status"
                             | "group"
                             | "group_name"
-                    );
+                            | "vendor"
+                            | "merchant"
+                            | "supplier"
+                            | "product"
+                            | "store"
+                            | "territory"
+                            | "team"
+                            | "location"
+                            | "continent"
+                            | "class"
+                            | "cost center"
+                            | "cost_center"
+                            | "expense type"
+                            | "expense_type"
+                            | "business unit"
+                            | "business_unit"
+                    ) || nl.ends_with(" type")
+                        || nl.ends_with("_type")
+                        || nl.ends_with(" group")
+                        || nl.ends_with(" brand");
                     let is_high_card_name = nl.ends_with("name") && !nl.contains("month") && !nl.contains("day");
-                    let prio = match (is_dim, is_primary_exec, is_secondary_exec, is_high_card_name) {
-                        (true, true, _, _) => 0,
-                        (true, false, true, _) => 1,
-                        (true, false, false, false) => 2,
-                        (false, true, _, _) | (false, false, true, _) => 3,
-                        (true, false, false, true) => 4,
-                        _ => 5,
+                    let prio = if is_time {
+                        6
+                    } else {
+                        match (is_dim, is_primary_exec, is_secondary_exec, is_high_card_name) {
+                            (true, true, _, _) => 0,
+                            (true, false, true, _) => 1,
+                            (true, false, false, false) => 2,
+                            (false, true, _, _) | (false, false, true, _) => 3,
+                            (true, false, false, true) => 4,
+                            _ => 5,
+                        }
                     };
                     Some((prio, c.table.to_lowercase(), col))
                 })
                 .collect();
             ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+            // Never let time columns (e.g. Dates[Day Name]) hijack single-period driver explains
+            // when any non-time business dimension exists
+            let ranked: Vec<(u8, String, String)> = if ranked.iter().any(|r| r.0 < 6) {
+                ranked.into_iter().filter(|r| r.0 < 6).collect()
+            } else {
+                ranked
+            };
             // Pick 1 executive dimension (prio <= 1) per distinct table first, then remaining executive
             // dimensions, before ever falling back to lower-priority or fact-table columns
             let mut cols: Vec<String> = Vec::with_capacity(4);
@@ -3115,6 +3288,24 @@ fn format_not_found(kind: &str, requested: &str, scope: &str, candidates: &[&str
     }
 }
 
+fn ws_name_matches(workspace_name: &str, ws_filter: Option<&str>) -> bool {
+    match ws_filter.filter(|s| !s.trim().is_empty()) {
+        Some(f) => workspace_name.to_lowercase().contains(&f.to_lowercase()),
+        None => true,
+    }
+}
+
+fn compact_error_line(e: &anyhow::Error) -> String {
+    let flat: String = e.to_string().split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= 220 {
+        flat
+    } else {
+        let mut out: String = flat.chars().take(217).collect();
+        out.push_str("...");
+        out
+    }
+}
+
 fn filter_by_ws(models: Vec<ModelSchema>, ws_filter: Option<&str>) -> Vec<ModelSchema> {
     match ws_filter.filter(|s| !s.trim().is_empty()) {
         Some(f) => {
@@ -3171,11 +3362,27 @@ fn is_time_column(schema: &ModelSchema, col_spec: &str) -> bool {
         || tl.contains("time")
         || matches!(
             cl.as_str(),
-            "date" | "year" | "quarter" | "month" | "monthname" | "yearmonth" | "week" | "period"
+            "date"
+                | "year"
+                | "quarter"
+                | "month"
+                | "monthname"
+                | "month name"
+                | "month_name"
+                | "day name"
+                | "day_name"
+                | "weekday"
+                | "yearmonth"
+                | "year month"
+                | "year_month"
+                | "week"
+                | "period"
         )
         || cl.ends_with("date")
         || cl.ends_with("month")
         || cl.ends_with("quarter")
+        || cl.starts_with("fiscal ")
+        || cl.starts_with("fiscal_")
 }
 
 /// Cyclic-safe multi-hop BFS over `(parent, child)` edges returning sorted descendant IDs within `max_hops`.

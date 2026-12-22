@@ -4195,3 +4195,202 @@ async fn full_24_check_suite_and_speed_bars() {
         })
     );
 }
+
+/// Focused regression tests for real-world multi-workspace production findings:
+/// 1. `discover` surfaces `skipped_models` errors instead of silently returning `model_count: 0`.
+/// 2. `discover(query)` never leaks FTS5 matches across workspaces or models.
+/// 3. Switching `--workspace` without `--refresh` fetches uncached workspaces seamlessly.
+/// 4. Wide multi-model `discover` caps measure previews (`measures_truncated`) and stubs low-relevance models.
+/// 5. Single-period `explain` never lets `'Dates'[Day Name]` hijack a business dimension breakdown.
+#[tokio::test]
+async fn regression_live_discover_and_explain_hardening() {
+    let app = Router::new()
+        .route(
+            "/v1/workspaces",
+            get(|| async {
+                Json(json!({
+                    "value": [
+                        { "id": "ws-broken", "displayName": "Broken DirectLake WS" },
+                        { "id": "ws-wide", "displayName": "Wide Enterprise WS" }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v1/workspaces/:ws/semanticModels",
+            get(|Path(ws): Path<String>| async move {
+                if ws == "ws-broken" {
+                    Json(json!({ "value": [{ "id": "sm-dl-fail", "displayName": "SM_DL_Fail" }] }))
+                } else {
+                    Json(json!({
+                        "value": [
+                            { "id": "sm-exp", "displayName": "SM_Expenses" },
+                            { "id": "sm-hr", "displayName": "SM_HR" },
+                            { "id": "sm-sales", "displayName": "SM_Sales" },
+                            { "id": "sm-ops", "displayName": "SM_Ops" },
+                            { "id": "sm-weather", "displayName": "SM_Weather" }
+                        ]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1.0/myorg/groups/:ws/datasets/:ds/refreshes",
+            get(|| async { Json(json!({ "value": [{ "endTime": "2026-12-23T00:00Z" }] })) }),
+        )
+        .route(
+            "/v1.0/myorg/groups/:ws/datasets/:ds/executeQueries",
+            post(|Path((_ws, ds)): Path<(String, String)>, Json(body): Json<Value>| async move {
+                if ds == "sm-dl-fail" {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": {
+                                "code": "DatasetExecuteQueriesError",
+                                "pbi.error": {
+                                    "details": [{
+                                        "detail": { "value": "We cannot load this Direct Lake dataset because your capacity does not support Direct Lake mode." }
+                                    }]
+                                }
+                            }
+                        })),
+                    )
+                        .into_response();
+                }
+                let q = body["queries"][0]["query"].as_str().unwrap_or("");
+                if q.contains("INFO.VIEW.TABLES") {
+                    let rows = if ds == "sm-exp" {
+                        json!([
+                            { "[Name]": "Expenses", "[Description]": "", "[IsHidden]": false },
+                            { "[Name]": "Dates", "[Description]": "", "[IsHidden]": false },
+                            { "[Name]": "Departments", "[Description]": "", "[IsHidden]": false }
+                        ])
+                    } else {
+                        json!([{ "[Name]": "Fact", "[Description]": "", "[IsHidden]": false }])
+                    };
+                    return Json(json!({ "results": [{ "tables": [{ "rows": rows }] }] })).into_response();
+                }
+                if q.contains("INFO.VIEW.COLUMNS") {
+                    let rows = if ds == "sm-exp" {
+                        json!([
+                            { "[Table]": "Expenses", "[Name]": "DateKey", "[DataType]": "Int64", "[IsHidden]": true, "[IsKey]": false },
+                            { "[Table]": "Expenses", "[Name]": "DeptKey", "[DataType]": "Int64", "[IsHidden]": true, "[IsKey]": false },
+                            { "[Table]": "Dates", "[Name]": "DateKey", "[DataType]": "Int64", "[IsHidden]": true, "[IsKey]": true },
+                            { "[Table]": "Dates", "[Name]": "Day Name", "[DataType]": "String", "[IsHidden]": false, "[IsKey]": false },
+                            { "[Table]": "Departments", "[Name]": "DeptKey", "[DataType]": "Int64", "[IsHidden]": true, "[IsKey]": true },
+                            { "[Table]": "Departments", "[Name]": "Department", "[DataType]": "String", "[IsHidden]": false, "[IsKey]": false }
+                        ])
+                    } else {
+                        json!([{ "[Table]": "Fact", "[Name]": "Category", "[DataType]": "String", "[IsHidden]": false, "[IsKey]": false }])
+                    };
+                    return Json(json!({ "results": [{ "tables": [{ "rows": rows }] }] })).into_response();
+                }
+                if q.contains("INFO.VIEW.MEASURES") {
+                    let rows = if ds == "sm-exp" {
+                        let mut ms: Vec<Value> = vec![json!({
+                            "[Table]": "Expenses", "[Name]": "Total Spend", "[Expression]": "SUM(Expenses[Amount])", "[IsHidden]": false
+                        })];
+                        for i in 1..=25 {
+                            ms.push(json!({
+                                "[Table]": "Expenses", "[Name]": format!("Expense KPI {i:02}"), "[Expression]": "SUM(Expenses[Amount])", "[IsHidden]": false
+                            }));
+                        }
+                        Value::Array(ms)
+                    } else {
+                        json!([{ "[Table]": "Fact", "[Name]": format!("{ds} Metric"), "[Expression]": "SUM(Fact[Val])", "[IsHidden]": false }])
+                    };
+                    return Json(json!({ "results": [{ "tables": [{ "rows": rows }] }] })).into_response();
+                }
+                if q.contains("INFO.VIEW.RELATIONSHIPS") {
+                    let rows = if ds == "sm-exp" {
+                        json!([
+                            { "[FromTable]": "Expenses", "[FromColumn]": "DateKey", "[ToTable]": "Dates", "[ToColumn]": "DateKey", "[IsActive]": true, "[CrossFilteringBehavior]": "OneDirection" },
+                            { "[FromTable]": "Expenses", "[FromColumn]": "DeptKey", "[ToTable]": "Departments", "[ToColumn]": "DeptKey", "[IsActive]": true, "[CrossFilteringBehavior]": "OneDirection" }
+                        ])
+                    } else {
+                        json!([])
+                    };
+                    return Json(json!({ "results": [{ "tables": [{ "rows": rows }] }] })).into_response();
+                }
+                if q.contains("Departments[Department]") {
+                    return Json(json!({
+                        "results": [{ "tables": [{ "rows": [
+                            { "Departments[Department]": "Engineering", "[Total Spend]": 600.0 },
+                            { "Departments[Department]": "Marketing", "[Total Spend]": 400.0 }
+                        ] }] }]
+                    }))
+                    .into_response();
+                }
+                if q.contains("Dates[Day Name]") {
+                    return Json(json!({
+                        "results": [{ "tables": [{ "rows": [
+                            { "Dates[Day Name]": "Monday", "[Total Spend]": 900.0 },
+                            { "Dates[Day Name]": "Tuesday", "[Total Spend]": 100.0 }
+                        ] }] }]
+                    }))
+                    .into_response();
+                }
+                Json(json!({ "results": [{ "tables": [{ "rows": [{ "[Total Spend]": 1000.0 }] }] }] })).into_response()
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base = format!("http://{addr}");
+
+    let http = FabricClient::build_http_client().unwrap();
+    let cache = Arc::new(LocalCache::open_memory().unwrap());
+    let fabric = FabricClient::with_bases(
+        http.clone(),
+        AuthProvider::with_static_token(http, "hardening-token", "hardening-user"),
+        &format!("{base}/v1"),
+        &format!("{base}/v1.0/myorg"),
+    );
+    let eng = RouterEngine::new(fabric, cache, None);
+
+    // 1. Wide workspace refresh populates SQLite FTS5 and truncates 26-measure overview preview to 15
+    let wide = eng.discover(None, Some("Wide Enterprise WS"), true).await.unwrap();
+    assert_eq!(wide["model_count"], 5);
+    let exp_entry = wide["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["model"] == "SM_Expenses")
+        .unwrap();
+    assert_eq!(exp_entry["measure_count"], 26, "preserves true total measure_count");
+    assert_eq!(exp_entry["measures"].as_array().unwrap().len(), 15, "caps overview preview at 15 measures");
+    assert_eq!(exp_entry["measures_truncated"], true);
+
+    // 2. Switching to Broken DirectLake WS without --refresh fetches live, surfaces skipped_models,
+    //    and leaks ZERO FTS5 matches from Wide Enterprise WS!
+    let broken = eng.discover(Some("total spend"), Some("Broken DirectLake WS"), false).await.unwrap();
+    assert_eq!(broken["model_count"], 0);
+    assert!(broken.get("matches").is_none(), "zero cross-workspace FTS5 leak");
+    let skipped = broken["skipped_models"].as_array().expect("skipped_models surfaced");
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["model"], "SM_DL_Fail");
+    assert!(skipped[0]["error"].as_str().unwrap().contains("Direct Lake"));
+
+    // 3. Query discover on 5-model workspace stubs irrelevant low-score models (compact payload)
+    let wide_q = eng.discover(Some("total spend department"), Some("Wide Enterprise WS"), false).await.unwrap();
+    assert_eq!(wide_q["models"][0]["model"], "SM_Expenses");
+    assert_eq!(wide_q["models"][0]["spotlight_pruned"], true);
+    let stubbed = wide_q["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m.get("columns_by_table").is_none() && m.get("measures").is_none())
+        .count();
+    assert!(stubbed >= 2, "low-relevance models in >3 model workspace are compacted to stubs");
+
+    // 4. Single-period explain chooses Departments[Department], NEVER Dates[Day Name]
+    let exp = eng
+        .explain("SM_Expenses", "Total Spend", vec![], vec![], None, 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        exp["contributors"]["dimension"], "'Departments'[Department]",
+        "single-period explain excludes Dates[Day Name] when business dimensions exist"
+    );
+}

@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.4.4 (2026-12-23)
+
+- Surfaced live catalog discovery errors as `skipped_models` (`workspace`, `model`, `error`) in `discover` instead of silently swallowing failed models (for example paused or unsupported Direct Lake capacities) and returning an empty catalog.
+- Scoped local SQLite FTS5 `discover(query)` matches strictly to the active workspace and model filter so cached objects from other workspaces never leak into `matches`, and seamlessly fetched uncached workspaces when switching `--workspace` without `--refresh`.
+- Prevented token blow-ups on wide enterprise workspaces: unfiltered multi-model `discover` caps per-model measure previews at `15` (preserving true `measure_count` with `measures_truncated: true`, while single-model `discover(model=...)` still returns all measures), and `discover(query)` on workspaces with more than 3 models compacts low-relevance models into 1-line stubs (`-61%` on live 7-model unfiltered `discover` and `-45%` on filtered `discover(query)`).
+- Excluded time columns such as `Dates[Day Name]` from automatic single-period `explain` breakdowns whenever any non-time business dimension exists (while still allowing explicit `decompose_by`), and broadened executive dimension recognition (`department`, `vendor`, `merchant`, `expense type`, `cost center`, `business unit`, etc.).
+
 ## v1.4.3 (2026-12-22)
 
 - Fixed `explain` candidate dimension selection in `src/engine.rs`: excluded high-cardinality free-text and audit/log columns (`note`, `audit`, `comment`, `desc`, `log`, `email`, `url`, `address`, `json`, `hash`, `guid`, `batch`, etc.) and prioritized primary executive dimension columns (`region`, `category`, `segment`) before secondary dimensions or fact-table columns.
