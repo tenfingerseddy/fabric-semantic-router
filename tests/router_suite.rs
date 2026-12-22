@@ -2531,7 +2531,13 @@ async fn full_24_check_suite_and_speed_bars() {
     .unwrap();
     assert_eq!(init_default["result"]["protocolVersion"], "2025-06-18", "check 108: defaults to latest 2025-06-18");
 
-    // Check 109: MCP tools/call returns typed structuredContent matching compact content[0].text identically
+    // Check 109: MCP tools/call returns compact single-copy JSON in content[0].text (NO duplicate structuredContent token bloat!)
+    // and enforces tight payload budgets on tools/list and pruned discover(query)
+    let mcp_tools_bytes = serde_json::to_string(&listed_tools).unwrap().len();
+    assert!(
+        mcp_tools_bytes <= 3800,
+        "check 109: MCP tools/list compact <= 3800 bytes (got: {mcp_tools_bytes})"
+    );
     let sc_rpc = handle_rpc(
         &eng_a,
         &json!({
@@ -2543,11 +2549,20 @@ async fn full_24_check_suite_and_speed_bars() {
     )
     .await
     .unwrap();
+    let discover_query_bytes = serde_json::to_string(&sc_rpc).unwrap().len();
+    assert!(
+        sc_rpc["result"].get("structuredContent").is_none(),
+        "check 109: omits duplicate structuredContent copy to cut MCP response tokens by >50%"
+    );
+    assert!(
+        discover_query_bytes <= 4500,
+        "check 109: pruned discover(query) MCP response <= 4500 bytes (got: {discover_query_bytes})"
+    );
     let sc_text_parsed: Value =
         serde_json::from_str(sc_rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        sc_rpc["result"]["structuredContent"], sc_text_parsed,
-        "check 109: structuredContent matches parsed content[0].text identically"
+    assert!(
+        sc_text_parsed["model_count"].as_u64().unwrap_or(0) >= 1,
+        "check 109: compact content[0].text parses cleanly as JSON"
     );
 
     // Check 110: Stateless Streamable HTTP MCP (POST /mcp + DELETE /mcp) handles initialize, 202 notifications,
@@ -2620,11 +2635,15 @@ async fn full_24_check_suite_and_speed_bars() {
         .json()
         .await
         .unwrap();
-    assert_eq!(mcp_q_a["result"]["structuredContent"]["ok"], true, "check 111: /mcp OBO user A ok");
-    assert_eq!(mcp_q_b["result"]["structuredContent"]["ok"], true, "check 111: /mcp OBO user B ok");
+    let mcp_q_a_body: Value =
+        serde_json::from_str(mcp_q_a["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let mcp_q_b_body: Value =
+        serde_json::from_str(mcp_q_b["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(mcp_q_a_body["ok"], true, "check 111: /mcp OBO user A ok");
+    assert_eq!(mcp_q_b_body["ok"], true, "check 111: /mcp OBO user B ok");
     assert_ne!(
-        mcp_q_a["result"]["structuredContent"]["rows"],
-        mcp_q_b["result"]["structuredContent"]["rows"],
+        mcp_q_a_body["rows"],
+        mcp_q_b_body["rows"],
         "check 111: Streamable HTTP POST /mcp strictly isolates RLS rows across OBO callers"
     );
 
@@ -3808,7 +3827,8 @@ async fn full_24_check_suite_and_speed_bars() {
     )
     .await
     .unwrap();
-    let exp_syn_sc = &mcp_exp_syn["result"]["structuredContent"];
+    let exp_syn_sc: Value =
+        serde_json::from_str(mcp_exp_syn["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(
         exp_syn_sc["model"], "Finance_SM",
         "check 149: MCP explain without model auto-routed 'opex' to Finance_SM (got: {exp_syn_sc})"
@@ -3816,6 +3836,45 @@ async fn full_24_check_suite_and_speed_bars() {
     assert_eq!(
         exp_syn_sc["routed_model_via"], "ontology:certified_metric",
         "check 149: MCP explain cites ontology:certified_metric"
+    );
+    // Also verify ontology_resolve includes human-readable modelName & modelStatus (avoids extra discover turn)
+    let res_opex = eng_route.ontology_resolve("opex", Some("metric")).await.unwrap();
+    assert_eq!(
+        res_opex["resolved"]["bindings"][0]["modelName"], "Finance_SM",
+        "check 149: ontology_resolve enriches binding with modelName (got: {res_opex})"
+    );
+    assert_eq!(
+        res_opex["resolved"]["bindings"][0]["modelStatus"], "certified",
+        "check 149: ontology_resolve enriches binding with modelStatus"
+    );
+    // And verify returned_rows_sum computes exact additive totals on multi-row queries while skipping non-additive ratios
+    let sum_q = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["Total Annual Cost".into()],
+            group_by: vec!["DimRegion[Region]".into()],
+            max_rows: 10,
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert!(
+        sum_q["returned_rows_sum"]["Total Annual Cost"].as_f64().unwrap_or(0.0) > 0.0,
+        "check 149: multi-row additive query includes returned_rows_sum (got: {sum_q})"
+    );
+    let ratio_q = eng_a
+        .query_batch(vec![SingleQuerySpec {
+            model: "Operations_SM".into(),
+            measures: vec!["Utilization %".into()],
+            group_by: vec!["Asset[Region]".into()],
+            max_rows: 10,
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert!(
+        ratio_q.get("returned_rows_sum").is_none(),
+        "check 149: multi-row non-additive ratio query never emits returned_rows_sum"
     );
     let exp_unique = eng_zc
         .explain("", "Active Assets", vec![], vec![], None, 5)
@@ -4101,6 +4160,8 @@ async fn full_24_check_suite_and_speed_bars() {
             "batch_speedup_x": (speedup * 100.0).round() / 100.0,
             "same_grain_fused_http_calls": calls_post_fuse - calls_pre_fuse,
             "bfs_100k_3hop_ms": bfs_100k_ms,
+            "mcp_tools_bytes": mcp_tools_bytes,
+            "discover_query_bytes": discover_query_bytes,
             "rls_cache_leaks": 0,
             "harmful_errors": 0
         })

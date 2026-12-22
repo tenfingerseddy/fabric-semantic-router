@@ -21,10 +21,11 @@ Business users want AI agents (Claude, Copilot, ChatGPT, Cursor) to pull deep, a
 - **Auth:** Microsoft work-account sign-in (pre-consented first-party client, zero Azure app registration), Service Principal (`FABRIC_*`/`AZURE_*`), or existing `az login` session. Cache keys always include `(user_hash, model_id, refresh_generation)` so RLS never leaks across users.
 - **Speed:** Cuts Fabric's ~0.9 s per-call REST wire tax via local FTS5 discovery, user-scoped dimension caching, warm HTTP/2 batched queries, single-shot parallel `explain`, and tiny token payloads.
 
-## 4. Out of scope
+## 4. Out of scope & discipline
 
 - Strictly read-only: zero model editing, zero TMDL authoring, zero deployment or admin mutation tools.
 - Zero local CSV/PBIP file requirement.
+- **No feature sprawl:** Keep the 7 read-only MCP tools frozen. Every future change must measurably improve live accuracy on hard models, end-to-end AI latency, LLM turn count, token/dollar cost, or code simplicity.
 
 ## 5. Milestones
 

@@ -840,8 +840,27 @@ fn yaml_str(s: &str) -> String {
 }
 
 /// Deterministic resolve of a business term/synonym against the Virtual Ontology.
+/// Enriches bindings with human-readable `modelName`, `modelStatus`, and `defaultDateColumn`
+/// so AI agents never need an extra `discover` turn to translate `modelId` UUIDs.
 pub fn resolve_term(ont: &VirtualOntology, term: &str, kind_filter: Option<&str>) -> Value {
     let q = term.trim().to_lowercase();
+    let model_info: HashMap<&str, &OntologyModel> = ont
+        .models
+        .iter()
+        .map(|m| (m.model_id.as_str(), m))
+        .collect();
+    let enrich_binding = |mut bval: Value, model_id: &str| -> Value {
+        if let Some(m) = model_info.get(model_id) {
+            if let Some(obj) = bval.as_object_mut() {
+                obj.insert("modelName".into(), json!(m.name));
+                obj.insert("modelStatus".into(), json!(m.status));
+                if let Some(dc) = &m.default_date_column {
+                    obj.insert("defaultDateColumn".into(), json!(dc));
+                }
+            }
+        }
+        bval
+    };
     let mut matches: Vec<(u8, Value)> = Vec::new();
 
     if kind_filter.is_none() || kind_filter == Some("metric") {
@@ -862,6 +881,11 @@ pub fn resolve_term(ont: &VirtualOntology, term: &str, kind_filter: Option<&str>
                 } else {
                     50
                 };
+                let enriched_bindings: Vec<Value> = m
+                    .bindings
+                    .iter()
+                    .map(|b| enrich_binding(json!(b), &b.model_id))
+                    .collect();
                 matches.push((
                     score,
                     json!({
@@ -871,7 +895,7 @@ pub fn resolve_term(ont: &VirtualOntology, term: &str, kind_filter: Option<&str>
                         "state": m.state,
                         "safety": m.safety,
                         "ownerModelId": m.owner_model_id,
-                        "bindings": m.bindings,
+                        "bindings": enriched_bindings,
                     }),
                 ));
             }
@@ -894,6 +918,11 @@ pub fn resolve_term(ont: &VirtualOntology, term: &str, kind_filter: Option<&str>
                 } else {
                     48
                 };
+                let enriched_bindings: Vec<Value> = c
+                    .bindings
+                    .iter()
+                    .map(|b| enrich_binding(json!(b), &b.model_id))
+                    .collect();
                 matches.push((
                     score,
                     json!({
@@ -901,7 +930,7 @@ pub fn resolve_term(ont: &VirtualOntology, term: &str, kind_filter: Option<&str>
                         "id": c.id,
                         "name": c.name,
                         "state": c.state,
-                        "bindings": c.bindings,
+                        "bindings": enriched_bindings,
                     }),
                 ));
             }

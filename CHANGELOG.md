@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.4.1 (2026-12-22)
+
+- Cut MCP response token usage by over `50%` by removing the duplicate `structuredContent` copy in `tools/call` and compacting `tools/list` (`4,297` -> `3,699` bytes) and `discover(query)` (`-74%` on live 4-model workspaces by capping `matches` to top `8`, `ontology_matches` to top `5` without raw UUID arrays, and truncating verbose descriptions).
+- Enriched `ontology_resolve` bindings with human-readable `modelName`, `modelStatus`, and `defaultDateColumn` so AI agents resolve certified terms without an extra `discover` turn.
+- Added exact `returned_rows_sum` on multi-row structured queries for strictly additive measures (skipping non-additive ratios) and compacted `dax` to a single line while omitting false boolean boilerplate (`blocked: false`, `deduped: false`).
+- Added hard `mcp_tools_bytes` (`<= 3800`) and `discover_query_bytes` (`<= 4500`) payload budget bars to `./eval.sh` and `EVAL.md`, keeping the suite at `155 / 155` checks (`0` clippy warnings).
+- Live 14-question Microsoft Fabric AI benchmark improvement vs `v1.3.0`: held `14 / 14` (`0` harmful errors) while cutting total wall time `-22.4%` (`148.4 s` -> `115.2 s`, `2.27x` faster than 2-tool IQ), median latency `-20.7%` (`9.74 s` -> `7.72 s`, `2.45x` faster), turns `-14%` (`57` -> `49`), and total LLM cost `-27.0%` (`$0.92` -> `$0.67`, `11.7%` cheaper than 2-tool IQ).
+
 ## v1.4.0 (2026-12-22)
 
 - Added Terraform-style `plan <old> <new> [--fail-on-breaking] [--max-risk <0..100>]` CLI subcommand and `plan_ontology_change` library API: computes a deterministic risk score (`0` to `100`), risk level (`low`, `medium`, `high`, `critical`), cascading downstream `blast_radius` (`affected_models`, `affected_metrics`, `affected_synonyms`, `affected_links`), `safe_to_apply` gate, and a verifiable 64-hex `plan_sha256` receipt.

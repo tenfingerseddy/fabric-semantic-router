@@ -35,22 +35,22 @@ pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "discover",
-            "description": "Search live Fabric workspaces/models (<2 ms FTS5), tables+columns, measures (with additive flags), shared keys, and KPI conflicts.",
-            "annotations": readonly_annotations("Discover Live Semantic Models", true),
+            "description": "Search live Fabric models, tables, columns, and measures (<2 ms). Use query to prune wide schemas.",
+            "annotations": readonly_annotations("Discover Models", true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
                     "workspace": { "type": "string" },
                     "model": { "type": "string" },
-                    "refresh": { "type": "boolean", "default": false }
+                    "refresh": { "type": "boolean" }
                 }
             }
         },
         {
             "name": "peek",
-            "description": "Inspect real distinct values of a column (with server-side search pushdown on large columns).",
-            "annotations": readonly_annotations("Peek Column Values", true),
+            "description": "List real distinct values of a column (server-side search on high-cardinality columns).",
+            "annotations": readonly_annotations("Peek Values", true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -58,15 +58,15 @@ pub fn tool_definitions() -> Value {
                     "table": { "type": "string" },
                     "column": { "type": "string" },
                     "search": { "type": "string" },
-                    "limit": { "type": "integer", "default": 50 }
+                    "limit": { "type": "integer" }
                 },
                 "required": ["model", "table", "column"]
             }
         },
         {
             "name": "query",
-            "description": "Run 1 or up to 12 parallel read-only queries (structured measures/group_by/filters/cross_model_filter OR raw EVALUATE DAX) with same-grain fusion, RLS, and ratio guards. Omit 'model' on structured queries to auto-route via the Virtual Ontology or live catalog.",
-            "annotations": readonly_annotations("Query Live Semantic Models", true),
+            "description": "Run 1-12 parallel read-only queries (structured or EVALUATE DAX). Omit model on structured queries to auto-route certified KPIs/synonyms directly; returns rows, owning model, and additive row totals.",
+            "annotations": readonly_annotations("Query Models", true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -74,20 +74,20 @@ pub fn tool_definitions() -> Value {
                     "dax": { "type": "string" },
                     "measures": { "type": "array", "items": { "type": "string" } },
                     "group_by": { "type": "array", "items": { "type": "string" } },
-                    "filters": { "type": "array", "items": { "type": "object" }, "description": "Filter ops: is, is_not, from, after, up_to, before, between, contains, not_contains, starts_with, ends_with, is_blank, is_not_blank." },
+                    "filters": { "type": "array", "items": { "type": "object" }, "description": "ops: is, is_not, from, after, up_to, before, between, contains, not_contains, starts_with, ends_with, is_blank, is_not_blank" },
                     "cross_model_filter": { "type": "object" },
                     "top": { "type": "integer" },
                     "sort_by": { "type": "string" },
-                    "descending": { "type": "boolean", "default": true },
-                    "max_rows": { "type": "integer", "default": 500 },
+                    "descending": { "type": "boolean" },
+                    "max_rows": { "type": "integer" },
                     "queries": { "type": "array", "items": { "type": "object" } }
                 }
             }
         },
         {
             "name": "explain",
-            "description": "Single-shot parallel top-drivers, YoY variance (compare_filters), non-additive refusal, and leave-one-out blank diagnosis. Omit 'model' to auto-route via the Virtual Ontology or live catalog.",
-            "annotations": readonly_annotations("Explain Metric Drivers & Variance", true),
+            "description": "Single-shot top drivers, YoY variance (compare_filters), or blank root-cause. Omit model to auto-route certified KPIs/synonyms directly.",
+            "annotations": readonly_annotations("Explain Metric", true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -96,28 +96,28 @@ pub fn tool_definitions() -> Value {
                     "filters": { "type": "array", "items": { "type": "object" } },
                     "compare_filters": { "type": "array", "items": { "type": "object" } },
                     "decompose_by": { "type": "string" },
-                    "top_k": { "type": "integer", "default": 5 }
+                    "top_k": { "type": "integer" }
                 },
                 "required": ["measure"]
             }
         },
         {
             "name": "ontology_search",
-            "description": "Search Virtual Ontology models, concepts, metrics, links, and synonyms (<2 ms FTS5).",
-            "annotations": readonly_annotations("Search Virtual Ontology", false),
+            "description": "Search Virtual Ontology models, concepts, metrics, links, and synonyms (<2 ms).",
+            "annotations": readonly_annotations("Search Ontology", false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
                     "kind": { "type": "string", "enum": ["model", "concept", "metric", "link"] },
-                    "limit": { "type": "integer", "default": 20 }
+                    "limit": { "type": "integer" }
                 }
             }
         },
         {
             "name": "ontology_resolve",
-            "description": "Resolve a business term or synonym to its certified Virtual Ontology metric or concept.",
-            "annotations": readonly_annotations("Resolve Business Term", false),
+            "description": "Resolve a business term or synonym to its certified metric/concept with owning modelName and modelStatus.",
+            "annotations": readonly_annotations("Resolve Term", false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -129,8 +129,8 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "ontology_lineage",
-            "description": "Inspect provenance, model bindings, safety, and links for an ontology metric or concept.",
-            "annotations": readonly_annotations("Inspect Metric Lineage", false),
+            "description": "Inspect provenance, bindings, safety, and links for an ontology metric or concept.",
+            "annotations": readonly_annotations("Inspect Lineage", false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -184,8 +184,7 @@ pub async fn handle_rpc(engine: &RouterEngine, req: &Value) -> Option<Value> {
                         "content": [{
                             "type": "text",
                             "text": serde_json::to_string(&payload).unwrap_or_default()
-                        }],
-                        "structuredContent": payload
+                        }]
                     }
                 }),
                 Err(e) => json!({

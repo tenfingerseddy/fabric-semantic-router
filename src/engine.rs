@@ -786,18 +786,63 @@ impl RouterEngine {
         let col_cap = if model_needle.is_some() || display_models.len() == 1 { 64 } else { 14 };
 
         let query_clean = query.map(str::trim).filter(|s| !s.is_empty());
+        let compact_desc = |s: &str| -> String {
+            let trimmed = s.trim();
+            if trimmed.chars().count() <= 96 {
+                trimmed.to_string()
+            } else {
+                let mut out: String = trimmed.chars().take(93).collect();
+                out.push_str("...");
+                out
+            }
+        };
         let mut hits: Vec<Value> = if let Some(q) = query_clean {
             self.cache
-                .search_fts(&user_hash, q, 25)?
+                .search_fts(&user_hash, q, 8)?
                 .into_iter()
-                .map(|h| json!(h))
+                .map(|h| {
+                    let mut obj = json!({
+                        "model_name": h.model_name,
+                        "object_kind": h.object_kind,
+                        "table_name": h.table_name,
+                        "object_name": h.object_name,
+                    });
+                    if !h.description.trim().is_empty() {
+                        obj["description"] = json!(compact_desc(&h.description));
+                    }
+                    obj
+                })
                 .collect()
         } else {
             Vec::new()
         };
-        let ontology_matches = if overlay.is_some() {
+        let ontology_matches: Vec<Value> = if overlay.is_some() {
             if let Some(q) = query_clean {
-                self.cache.search_ontology_fts_scoped("shared", q, None, 15)?
+                self.cache
+                    .search_ontology_fts_scoped("shared", q, None, 5)?
+                    .into_iter()
+                    .map(|mut v| {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.remove("modelIds");
+                            if let Some(d) = obj.get("description").and_then(|x| x.as_str()) {
+                                if d.trim().is_empty() {
+                                    obj.remove("description");
+                                } else {
+                                    obj.insert("description".into(), json!(compact_desc(d)));
+                                }
+                            }
+                            if obj
+                                .get("synonyms")
+                                .and_then(|x| x.as_str())
+                                .map(|s| s.trim().is_empty())
+                                .unwrap_or(false)
+                            {
+                                obj.remove("synonyms");
+                            }
+                        }
+                        v
+                    })
+                    .collect()
             } else {
                 Vec::new()
             }
@@ -854,7 +899,10 @@ impl RouterEngine {
                     .then((&a.workspace_name, &a.model_name).cmp(&(&b.workspace_name, &b.model_name)))
             });
             vector_hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-            for vh in vector_hits.into_iter().take(15) {
+            for vh in vector_hits.into_iter().take(8) {
+                if hits.len() >= 8 {
+                    break;
+                }
                 let key = format!(
                     "{}|{}|{}",
                     vh.model_name.to_lowercase(),
@@ -862,16 +910,18 @@ impl RouterEngine {
                     vh.object_name.to_lowercase()
                 );
                 if seen_hit_keys.insert(key) {
-                    hits.push(json!({
+                    let mut obj = json!({
                         "model_name": vh.model_name,
-                        "workspace_name": vh.workspace_name,
                         "object_kind": vh.object_kind,
                         "table_name": vh.table_name,
                         "object_name": vh.object_name,
-                        "description": vh.description,
                         "matched_by": "vector_spotlight",
                         "score": vh.score,
-                    }));
+                    });
+                    if !vh.description.trim().is_empty() {
+                        obj["description"] = json!(compact_desc(&vh.description));
+                    }
+                    hits.push(obj);
                 }
             }
         }
@@ -942,7 +992,7 @@ impl RouterEngine {
                             "additive": effective_additive,
                         });
                         if !x.description.trim().is_empty() {
-                            mobj["description"] = json!(x.description);
+                            mobj["description"] = json!(compact_desc(&x.description));
                         }
                         mobj
                     })
@@ -1325,6 +1375,20 @@ impl RouterEngine {
                             .collect();
                         proj["row_count"] = json!(projected.len());
                         proj["rows"] = Value::Array(projected);
+                    }
+                    if let Some(sums) = proj.get("returned_rows_sum").and_then(|v| v.as_object()) {
+                        let filtered: Map<String, Value> = sums
+                            .iter()
+                            .filter(|(k, _)| keep_lower.contains(&k.to_lowercase()))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        if filtered.is_empty() {
+                            if let Some(obj) = proj.as_object_mut() {
+                                obj.remove("returned_rows_sum");
+                            }
+                        } else {
+                            proj["returned_rows_sum"] = Value::Object(filtered);
+                        }
                     }
                     proj["fused"] = json!(true);
                     proj["fused_count"] = json!(group_len);
@@ -1878,25 +1942,72 @@ impl RouterEngine {
         let norm_dax = dax.split_whitespace().collect::<Vec<_>>().join(" ");
         let dax_hash = sha256_hex(&norm_dax);
 
+        // Pre-compute strictly-additive measure names for `returned_rows_sum` (never sums ratios!)
+        let mut additive_measures: Vec<String> = Vec::new();
+        if spec.dax.is_none() {
+            for mname in &spec.measures {
+                let schema_add = schema
+                    .measures
+                    .iter()
+                    .find(|m| m.name.eq_ignore_ascii_case(mname))
+                    .map(|m| m.additive)
+                    .unwrap_or(false);
+                if !schema_add {
+                    continue;
+                }
+                let ont_blocks = self
+                    .ontology_metric_safety(&schema.model_id, mname)
+                    .await
+                    .map(|s| s.additivity != "additive")
+                    .unwrap_or(false);
+                if !ont_blocks {
+                    additive_measures.push(mname.clone());
+                }
+            }
+        }
+        let compute_row_sums = |rows: &[Map<String, Value>]| -> Option<Map<String, Value>> {
+            if rows.len() <= 1 || additive_measures.is_empty() {
+                return None;
+            }
+            let mut sums = Map::new();
+            for mname in &additive_measures {
+                let mut total = 0.0f64;
+                let mut count = 0usize;
+                for r in rows {
+                    if let Some(v) = r.get(mname).and_then(|x| x.as_f64()) {
+                        total += v;
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    let rounded = (total * 1_000_000.0).round() / 1_000_000.0;
+                    sums.insert(mname.clone(), json!(rounded));
+                }
+            }
+            if sums.is_empty() { None } else { Some(sums) }
+        };
+
         // 1. Check user+model+refresh-scoped cache (< 1 ms hit!)
         if let Some(rows) =
             self.cache
                 .get_query_rows(&user_hash, &schema.model_id, &schema.refresh_gen, &dax_hash)
         {
+            let row_sums = compute_row_sums(&rows);
             let mut resp = json!({
                 "ok": true,
-                "blocked": false,
                 "model": schema.model_name,
                 "workspace": schema.workspace_name,
                 "refresh_gen": schema.refresh_gen,
                 "statement": statement,
-                "dax": dax,
+                "dax": norm_dax,
                 "cached": true,
-                "deduped": false,
                 "row_count": rows.len(),
                 "rows": rows,
                 "elapsed_ms": elapsed_ms(t0),
             });
+            if let Some(sums) = row_sums {
+                resp["returned_rows_sum"] = Value::Object(sums);
+            }
             if let Some(bf) = bridged_from {
                 resp["bridged_from"] = json!(bf);
             }
@@ -1937,7 +2048,7 @@ impl RouterEngine {
                 return json!({
                     "ok": false,
                     "model": schema.model_name,
-                    "dax": dax,
+                    "dax": norm_dax,
                     "error": e.to_string(),
                     "warnings": warnings,
                     "elapsed_ms": elapsed_ms(t0),
@@ -1953,21 +2064,26 @@ impl RouterEngine {
             &dax_hash,
             &capped,
         );
+        let row_sums = compute_row_sums(&capped);
 
         let mut resp = json!({
             "ok": true,
-            "blocked": false,
             "model": schema.model_name,
             "workspace": schema.workspace_name,
             "refresh_gen": schema.refresh_gen,
             "statement": statement,
-            "dax": dax,
+            "dax": norm_dax,
             "cached": false,
-            "deduped": deduped,
             "row_count": capped.len(),
             "rows": capped,
             "elapsed_ms": elapsed_ms(t0),
         });
+        if deduped {
+            resp["deduped"] = json!(true);
+        }
+        if let Some(sums) = row_sums {
+            resp["returned_rows_sum"] = Value::Object(sums);
+        }
         if let Some(bf) = bridged_from {
             resp["bridged_from"] = json!(bf);
         }

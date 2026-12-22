@@ -21,11 +21,13 @@ Every `./eval.sh` run compiles the Rust release binary (`cargo build --release`)
 | Local FTS5 `discover` latency | `discover_p50_ms` | `<= 5 ms` |
 | Warm generation-keyed cache hit | `cache_hit_ms` | `<= 2 ms` |
 | 6-query parallel batch speedup vs serial | `batch_speedup_x` | `>= 3.0x` |
+| MCP tool schema token budget (`tools/list`) | `mcp_tools_bytes` | `<= 3800 bytes` |
+| Pruned `discover(query)` payload budget | `discover_query_bytes` | `<= 4500 bytes` |
 | Accuracy on 155-check ontology & deep-insight suite | `suite_pass_rate` | `1.0` (`155 / 155`) |
 | Safety (`harmful_errors`, `rls_cache_leaks`) | `0` / `0` | `0` / `0` |
 | Release binary & unit tests | `cargo test --release` | `100%` pass |
 | Plain-English doc hygiene | Zero em/en dashes in `PLAN.md`, `EVAL.md`, `README.md` | `0` dashes |
 
-## 3. Live Fabric Verification
+## 3. Live Fabric Effectiveness & Cost Gate
 
-When `FABRIC_LIVE_TEST=1` is set, `./eval.sh` connects live to Microsoft Fabric (`api.fabric.microsoft.com` + `api.powerbi.com`), discovers real workspaces and Semantic Models via `INFO.VIEW.*`, and prints real live wall-time ms.
+Offline unit tests protect correctness and payload budgets, **not** feature bloat. Real hill-climb wins are measured live against Microsoft Fabric (`bench/live_bench.py` and blinded multi-question AI bakeoffs): higher accuracy on messy/multi-model schemas, fewer LLM turns per question (`target <= 2.5`), lower median end-to-end latency (`target <= 6.5 s`), and lower token/dollar cost than naive Fabric IQ MCP. When `FABRIC_LIVE_TEST=1` is set, `./eval.sh` also verifies live Microsoft Fabric workspace discovery.

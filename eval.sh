@@ -88,6 +88,8 @@ summary = {
         "discover_p50_ms": m["discover_p50_ms"],
         "cache_hit_ms": m["cache_hit_ms"],
         "batch_speedup_x": m["batch_speedup_x"],
+        "mcp_tools_bytes": m["mcp_tools_bytes"],
+        "discover_query_bytes": m["discover_query_bytes"],
         "rls_cache_leaks": m["rls_cache_leaks"],
         "harmful_errors": m["harmful_errors"],
     },
@@ -105,6 +107,10 @@ if m["cache_hit_ms"] > 2.0:
     fails.append(f"cache_hit_ms {m['cache_hit_ms']} > 2.0")
 if m["batch_speedup_x"] < 3.0:
     fails.append(f"batch_speedup_x {m['batch_speedup_x']} < 3.0")
+if m["mcp_tools_bytes"] > 3800:
+    fails.append(f"mcp_tools_bytes {m['mcp_tools_bytes']} > 3800")
+if m["discover_query_bytes"] > 4500:
+    fails.append(f"discover_query_bytes {m['discover_query_bytes']} > 4500")
 if m["rls_cache_leaks"] != 0 or m["harmful_errors"] != 0:
     fails.append("safety regression")
 if fails:
