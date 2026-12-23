@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.4.6 (2026-12-23)
+
+- Fixed `check_reachability` in `src/dax.rs` for measure-only display tables (such as `Key Measures`, `_Measures`, or `KPIs` with zero visible data columns and zero relationships): connected star-schema dimensions (`Product`, `Customer`, `Date`, `Store`) are now recognized as reachable while disconnected Calculation Group and parameter tables remain flagged. Eliminates false-positive relationship warnings in `query` and fixes `explain` on measure-table models (previously fell back to arbitrary first columns like `Customer[Name]` instead of executive axes like `Product[Category]` and `Customer[Country Region]`).
+- Fixed `returned_rows_sum` in `src/engine.rs` to skip summing across disconnected `group_by` tables and Calculation Groups (such as `Time Intelligence[Time Calculation]` where rows represent `Current`, `YTD`, `PY`, and `YoY %`), preventing invalid cross-calculation totals while preserving exact additive totals on real dimension slices.
+
 ## v1.4.5 (2026-12-23)
 
 - Fixed Vector Spotlight `discover(query)` column pruning and `date_axis` selection in `src/vector.rs`: excluded integer surrogate keys (`*Key`, `*Id`, `is_key`) from `is_date_col` and demoted unrequested surrogate keys (`0.25x`) so fact-table foreign keys like `Sales[OrderDateKey]` and `Sales[SalesLineKey]` never crowd out dimension columns or hijack `date_axis`.

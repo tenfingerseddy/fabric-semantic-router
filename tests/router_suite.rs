@@ -16,13 +16,14 @@ use open_fabric_ontology::{
     auth::AuthProvider,
     cache::LocalCache,
     dax::{
-        build_filter_expr, build_structured_dax, detect_kpi_conflicts, format_dax_literal,
-        is_non_additive, validate_readonly_dax, FilterSpec,
+        build_filter_expr, build_structured_dax, check_reachability, detect_kpi_conflicts,
+        format_dax_literal, is_non_additive, validate_readonly_dax, FilterSpec,
     },
     engine::{bfs_chain_ids, CrossModelFilter, RouterEngine, SingleQuerySpec},
     fabric::{
         extract_pbi_error_message, next_continuation_url, normalize_dax_row, ColumnMeta,
-        FabricClient, MeasureMeta, ModelSchema, SemanticModelRef, TableMeta, Workspace,
+        FabricClient, MeasureMeta, ModelSchema, RelationshipMeta, SemanticModelRef, TableMeta,
+        Workspace,
     },
     http::build_router,
     mcp::handle_rpc,
@@ -4263,7 +4264,8 @@ async fn regression_live_discover_and_explain_hardening() {
                         json!([
                             { "[Name]": "Expenses", "[Description]": "", "[IsHidden]": false },
                             { "[Name]": "Dates", "[Description]": "", "[IsHidden]": false },
-                            { "[Name]": "Departments", "[Description]": "", "[IsHidden]": false }
+                            { "[Name]": "Departments", "[Description]": "", "[IsHidden]": false },
+                            { "[Name]": "Time Intelligence", "[Description]": "", "[IsHidden]": false }
                         ])
                     } else {
                         json!([{ "[Name]": "Fact", "[Description]": "", "[IsHidden]": false }])
@@ -4278,7 +4280,8 @@ async fn regression_live_discover_and_explain_hardening() {
                             { "[Table]": "Dates", "[Name]": "DateKey", "[DataType]": "Int64", "[IsHidden]": true, "[IsKey]": true },
                             { "[Table]": "Dates", "[Name]": "Day Name", "[DataType]": "String", "[IsHidden]": false, "[IsKey]": false },
                             { "[Table]": "Departments", "[Name]": "DeptKey", "[DataType]": "Int64", "[IsHidden]": true, "[IsKey]": true },
-                            { "[Table]": "Departments", "[Name]": "Department", "[DataType]": "String", "[IsHidden]": false, "[IsKey]": false }
+                            { "[Table]": "Departments", "[Name]": "Department", "[DataType]": "String", "[IsHidden]": false, "[IsKey]": false },
+                            { "[Table]": "Time Intelligence", "[Name]": "Time Calculation", "[DataType]": "String", "[IsHidden]": false, "[IsKey]": false }
                         ])
                     } else {
                         json!([{ "[Table]": "Fact", "[Name]": "Category", "[DataType]": "String", "[IsHidden]": false, "[IsKey]": false }])
@@ -4311,6 +4314,16 @@ async fn regression_live_discover_and_explain_hardening() {
                         json!([])
                     };
                     return Json(json!({ "results": [{ "tables": [{ "rows": rows }] }] })).into_response();
+                }
+                if q.contains("Time Intelligence'[Time Calculation]") {
+                    return Json(json!({
+                        "results": [{ "tables": [{ "rows": [
+                            { "Time Intelligence[Time Calculation]": "Current", "[Total Spend]": 1000.0 },
+                            { "Time Intelligence[Time Calculation]": "PY", "[Total Spend]": 800.0 },
+                            { "Time Intelligence[Time Calculation]": "YoY %", "[Total Spend]": 0.25 }
+                        ] }] }]
+                    }))
+                    .into_response();
                 }
                 if q.contains("Departments[Department]") {
                     return Json(json!({
@@ -4467,5 +4480,92 @@ async fn regression_live_discover_and_explain_hardening() {
         pruned_unrelated.top_score < 0.35,
         "year token '2025' does not inflate unrelated model top_score (got {})",
         pruned_unrelated.top_score
+    );
+
+    // 6. Measure-only display tables (e.g. "Key Measures" with 0 visible columns and 0 relationships):
+    //    connected star-schema dimensions are reachable, while disconnected Calc Groups / parameters stay flagged
+    let measure_table_schema = ModelSchema {
+        workspace_id: "ws-1".into(),
+        workspace_name: "WS".into(),
+        model_id: "sm-mt".into(),
+        model_name: "Contoso Style".into(),
+        refresh_gen: "g1".into(),
+        tables: vec![
+            TableMeta { name: "Sales".into(), description: "".into(), is_hidden: true },
+            TableMeta { name: "Product".into(), description: "".into(), is_hidden: false },
+            TableMeta { name: "Customer".into(), description: "".into(), is_hidden: false },
+            TableMeta { name: "Key Measures".into(), description: "".into(), is_hidden: false },
+            TableMeta { name: "Time Intelligence".into(), description: "".into(), is_hidden: false },
+        ],
+        columns: vec![
+            ColumnMeta { table: "Product".into(), name: "Category".into(), data_type: "String".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Customer".into(), name: "Continent".into(), data_type: "String".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Key Measures".into(), name: "Dummy".into(), data_type: "Int64".into(), description: "".into(), is_hidden: true, is_key: false },
+            ColumnMeta { table: "Time Intelligence".into(), name: "Time Calc".into(), data_type: "String".into(), description: "".into(), is_hidden: false, is_key: false },
+        ],
+        measures: vec![MeasureMeta {
+            table: "Key Measures".into(),
+            name: "Sales Amount".into(),
+            expression: "".into(),
+            format_string: "".into(),
+            description: "".into(),
+            display_folder: "".into(),
+            is_hidden: false,
+            additive: true,
+        }],
+        relationships: vec![
+            RelationshipMeta {
+                from_table: "Sales".into(),
+                from_column: "ProductKey".into(),
+                to_table: "Product".into(),
+                to_column: "ProductKey".into(),
+                is_active: true,
+                cross_filtering: "OneDirection".into(),
+            },
+            RelationshipMeta {
+                from_table: "Sales".into(),
+                from_column: "CustomerKey".into(),
+                to_table: "Customer".into(),
+                to_column: "CustomerKey".into(),
+                is_active: true,
+                cross_filtering: "OneDirection".into(),
+            },
+        ],
+    };
+    assert!(
+        check_reachability(
+            &measure_table_schema,
+            &["Sales Amount".into()],
+            &["Product[Category]".into(), "Customer[Continent]".into()],
+        )
+        .is_empty(),
+        "star-schema dimensions are reachable for measures housed in a measure-only table"
+    );
+    assert!(
+        !check_reachability(
+            &measure_table_schema,
+            &["Sales Amount".into()],
+            &["Time Intelligence[Time Calc]".into()],
+        )
+        .is_empty(),
+        "disconnected Calc Group / parameter tables remain flagged even with a measure-only table"
+    );
+
+    // 7. Calculation Group / disconnected group_by MUST NOT compute bogus returned_rows_sum (e.g. Current + PY + YoY %)
+    let cg_q = eng
+        .query_batch(vec![SingleQuerySpec {
+            model: "SM_Expenses".into(),
+            measures: vec!["Total Spend".into()],
+            group_by: vec!["Time Intelligence[Time Calculation]".into()],
+            max_rows: 10,
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(cg_q["ok"], true);
+    assert_eq!(cg_q["row_count"], 3);
+    assert!(
+        cg_q.get("returned_rows_sum").is_none(),
+        "disconnected Calc Group query must omit returned_rows_sum instead of summing Current + PY + YoY %"
     );
 }

@@ -170,7 +170,8 @@ pub fn quote_dax_str(s: &str) -> String {
 }
 
 /// Check that every group_by / filter table can reach every measure's table through active relationships.
-/// Prevents repeating grand totals caused by disconnected tables.
+/// Prevents repeating grand totals caused by disconnected tables, while recognizing measure-only display
+/// tables (e.g. `Key Measures`, `_Measures`) that hold measures with zero visible data columns.
 pub fn check_reachability(
     schema: &ModelSchema,
     measure_names: &[String],
@@ -181,10 +182,13 @@ pub fn check_reachability(
     }
     // Build directed filter-propagation graph: ToTable (one-side) -> FromTable (many-side), plus reverse if BothDirections
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut rel_tables: HashSet<String> = HashSet::new();
     for r in &schema.relationships {
         if !r.is_active {
             continue;
         }
+        rel_tables.insert(r.from_table.to_lowercase());
+        rel_tables.insert(r.to_table.to_lowercase());
         adj.entry(r.to_table.as_str())
             .or_default()
             .push(r.from_table.as_str());
@@ -194,6 +198,15 @@ pub fn check_reachability(
                 .push(r.to_table.as_str());
         }
     }
+
+    let is_measure_only_table = |tbl: &str| -> bool {
+        if rel_tables.contains(&tbl.to_lowercase()) {
+            return false;
+        }
+        !schema.columns.iter().any(|c| {
+            !c.is_hidden && !c.name.starts_with("RowNumber-") && c.table.eq_ignore_ascii_case(tbl)
+        })
+    };
 
     let mut warnings = Vec::new();
     let measure_tables: Vec<(&str, &str)> = measure_names
@@ -211,9 +224,28 @@ pub fn check_reachability(
         let Ok((src_tbl, _)) = split_table_column(col) else {
             continue;
         };
+        let src_lower = src_tbl.to_lowercase();
         for (m_name, m_tbl) in &measure_tables {
             if src_tbl.eq_ignore_ascii_case(m_tbl) {
                 continue;
+            }
+            if is_measure_only_table(m_tbl) {
+                // Measure lives in a display container table (e.g. "Key Measures"): allow any table
+                // participating in the active relationship graph (or any non-disconnected table when
+                // the model has only a single data table and no relationships).
+                let ok = if !rel_tables.is_empty() {
+                    rel_tables.contains(&src_lower)
+                } else {
+                    let visible_data_tables = schema
+                        .tables
+                        .iter()
+                        .filter(|t| !t.is_hidden && !is_measure_only_table(&t.name))
+                        .count();
+                    visible_data_tables <= 1
+                };
+                if ok {
+                    continue;
+                }
             }
             if !can_reach(&adj, &src_tbl, m_tbl) {
                 warnings.push(format!(

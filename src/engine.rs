@@ -1859,6 +1859,7 @@ impl RouterEngine {
         };
 
         let mut warnings = Vec::new();
+        let mut group_by_disconnected = false;
         if let Some(status) = self.ontology_model_status(&schema.model_id).await {
             if status == "deprecated" {
                 warnings.push(format!(
@@ -2008,9 +2009,11 @@ impl RouterEngine {
             }
 
             // Check active relationship reachability BEFORE hitting Fabric
-            let mut cols: Vec<String> = spec.group_by.clone();
-            cols.extend(spec.filters.iter().map(|f| f.column.clone()));
-            warnings.extend(check_reachability(&schema, &spec.measures, &cols));
+            let group_reach_warnings = check_reachability(&schema, &spec.measures, &spec.group_by);
+            group_by_disconnected = !group_reach_warnings.is_empty();
+            let filter_cols: Vec<String> = spec.filters.iter().map(|f| f.column.clone()).collect();
+            warnings.extend(group_reach_warnings);
+            warnings.extend(check_reachability(&schema, &spec.measures, &filter_cols));
 
             // Warn if grouping a semi_additive_time measure across a time axis
             let time_groups: Vec<&str> = spec
@@ -2074,9 +2077,20 @@ impl RouterEngine {
         let norm_dax = dax.split_whitespace().collect::<Vec<_>>().join(" ");
         let dax_hash = sha256_hex(&norm_dax);
 
-        // Pre-compute strictly-additive measure names for `returned_rows_sum` (never sums ratios!)
+        // Pre-compute strictly-additive measure names for `returned_rows_sum` (never sums ratios,
+        // disconnected tables, or Calculation Groups like Current + YTD + PY + YoY %!)
+        let group_by_unsafe_to_sum = spec.dax.is_none()
+            && (group_by_disconnected
+                || spec.group_by.iter().any(|g| {
+                    let tl = split_table_column(g)
+                        .map(|(t, _)| t.to_lowercase())
+                        .unwrap_or_default();
+                    tl.contains("time intelligence")
+                        || tl.contains("calculation group")
+                        || tl.contains("calc group")
+                }));
         let mut additive_measures: Vec<String> = Vec::new();
-        if spec.dax.is_none() {
+        if spec.dax.is_none() && !group_by_unsafe_to_sum {
             for mname in &spec.measures {
                 let schema_add = schema
                     .measures
