@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.4.9 (2026-12-24)
+
+- Fixed `explain` (`src/engine.rs`) on `CALCULATE`-filtered measures (such as `Open Promises` with `CALCULATE(..., State = "Open")`): when a candidate dimension repeats the exact grand total on every row (`all_repeat_total`), `explain` now skips that filter-insensitive column on auto-pick (both single-period and YoY) so valid additive dimensions (`Region`, `Segment`, `AccountType`) succeed instead of falsely marking the entire measure non-additive; explicit `decompose_by` on a filter-insensitive column returns a clear `filter_insensitive` explanation.
+- Auto-normalized reversed `between` range bounds in `build_filter_expr` (`src/dax.rs`) for ISO dates (`["2025-03-31", "2025-01-01"]`) and numbers (`[2025, 2024]`) so swapped bounds evaluate the intended inclusive range instead of silently returning 0 rows.
+- Lowered default MCP `ontology_search` `limit` from `20` to `10` in `src/mcp.rs` (explicit `limit` still respected), cutting default `ontology_search` response tokens by roughly `50%`.
+
 ## v1.4.8 (2026-12-24)
 
 - Canonicalized bare and shorthand column specs (`"Category"` -> `"Product[Category]"`, `"Year"` -> `"Date[Year]"`) inside `query_batch` before computing fusion keys so semantically identical same-grain slots fuse into 1 Fabric HTTP call (`fused_calls_saved >= 1`) even when one slot uses bare column shorthand.

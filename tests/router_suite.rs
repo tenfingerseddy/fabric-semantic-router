@@ -4277,6 +4277,7 @@ async fn regression_live_discover_and_explain_hardening() {
                         json!([
                             { "[Table]": "Expenses", "[Name]": "DateKey", "[DataType]": "Int64", "[IsHidden]": true, "[IsKey]": false },
                             { "[Table]": "Expenses", "[Name]": "DeptKey", "[DataType]": "Int64", "[IsHidden]": true, "[IsKey]": false },
+                            { "[Table]": "Expenses", "[Name]": "State", "[DataType]": "String", "[IsHidden]": false, "[IsKey]": false },
                             { "[Table]": "Dates", "[Name]": "DateKey", "[DataType]": "Int64", "[IsHidden]": true, "[IsKey]": true },
                             { "[Table]": "Dates", "[Name]": "Day Name", "[DataType]": "String", "[IsHidden]": false, "[IsKey]": false },
                             { "[Table]": "Departments", "[Name]": "DeptKey", "[DataType]": "Int64", "[IsHidden]": true, "[IsKey]": true },
@@ -4297,8 +4298,11 @@ async fn regression_live_discover_and_explain_hardening() {
                             json!({
                                 "[Table]": "Expenses", "[Name]": "Active Spenders", "[Expression]": "", "[IsHidden]": false
                             }),
+                            json!({
+                                "[Table]": "Expenses", "[Name]": "Open Claims", "[Expression]": "", "[IsHidden]": false
+                            }),
                         ];
-                        for i in 1..=24 {
+                        for i in 1..=23 {
                             ms.push(json!({
                                 "[Table]": "Expenses", "[Name]": format!("Expense KPI {i:02}"), "[Expression]": "SUM(Expenses[Amount])", "[IsHidden]": false
                             }));
@@ -4335,6 +4339,31 @@ async fn regression_live_discover_and_explain_hardening() {
                 if q.contains("TREATAS({\"Engineering\"}") {
                     return Json(json!({
                         "results": [{ "tables": [{ "rows": [{ "[Total Spend]": 600.0 }] }] }]
+                    }))
+                    .into_response();
+                }
+                if q.contains("[Open Claims]") && q.contains("Expenses'[State]") {
+                    // CALCULATE(..., State = "Open") repeats grand total (66) on every row!
+                    return Json(json!({
+                        "results": [{ "tables": [{ "rows": [
+                            { "Expenses[State]": "Open", "[Open Claims]": 66.0 },
+                            { "Expenses[State]": "Done", "[Open Claims]": 66.0 }
+                        ] }] }]
+                    }))
+                    .into_response();
+                }
+                if q.contains("[Open Claims]") && q.contains("Departments'[Department]") {
+                    return Json(json!({
+                        "results": [{ "tables": [{ "rows": [
+                            { "Departments[Department]": "Engineering", "[Open Claims]": 40.0 },
+                            { "Departments[Department]": "Marketing", "[Open Claims]": 26.0 }
+                        ] }] }]
+                    }))
+                    .into_response();
+                }
+                if q.contains("[Open Claims]") {
+                    return Json(json!({
+                        "results": [{ "tables": [{ "rows": [{ "[Open Claims]": 66.0 }] }] }]
                     }))
                     .into_response();
                 }
@@ -4743,5 +4772,52 @@ async fn regression_live_discover_and_explain_hardening() {
     assert!(
         yoy_blank_prev["comparison_filter_hints"].is_array(),
         "blank comparison period forwards comparison_filter_hints"
+    );
+
+    // 13. CALCULATE-overwritten filter-insensitive column (`Expenses[State]` repeating 66 on every row):
+    //     auto-explain skips it so valid additive `Departments[Department]` succeeds; explicit decompose_by flags filter_insensitive
+    let exp_open = eng
+        .explain("SM_Expenses", "Open Claims", vec![], vec![], None, 5)
+        .await
+        .unwrap();
+    assert_eq!(exp_open["additive"], true, "filter-insensitive State does not falsely mark Open Claims non-additive");
+    assert_eq!(exp_open["contributors"]["dimension"], "'Departments'[Department]");
+    let exp_open_explicit = eng
+        .explain("SM_Expenses", "Open Claims", vec![], vec![], Some("Expenses[State]"), 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        exp_open_explicit["contributors"]["additive_check"], "filter_insensitive",
+        "explicit decompose_by on CALCULATE-overwritten column returns clear filter_insensitive reason"
+    );
+
+    // 14. Reversed `between` bounds auto-swap cleanly for ISO dates and numeric columns
+    let rev_date = build_filter_expr(
+        &sales_schema,
+        &FilterSpec {
+            column: "Date[Date]".into(),
+            op: "between".into(),
+            values: vec!["2025-03-31".into(), "2025-01-01".into()],
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        rev_date.contains(">= DATE(2025, 1, 1) && 'Date'[Date] <= DATE(2025, 3, 31)"),
+        "reversed ISO date between bounds swap cleanly (got {rev_date})"
+    );
+    let rev_num = build_filter_expr(
+        &sales_schema,
+        &FilterSpec {
+            column: "Date[Year]".into(),
+            op: "between".into(),
+            values: vec!["2025".into(), "2024".into()],
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        rev_num.contains(">= 2024 && 'Date'[Year] <= 2025"),
+        "reversed numeric between bounds swap cleanly (got {rev_num})"
     );
 }

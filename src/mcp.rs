@@ -260,7 +260,7 @@ async fn dispatch_tool(engine: &RouterEngine, name: &str, args: Value) -> Result
         }
         "ontology_search" => {
             let q = args["query"].as_str().unwrap_or("");
-            let limit = args["limit"].as_u64().unwrap_or(20) as usize;
+            let limit = args["limit"].as_u64().unwrap_or(10) as usize;
             engine
                 .ontology_search(q, args["kind"].as_str(), limit)
                 .await

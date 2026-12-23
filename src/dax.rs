@@ -402,8 +402,21 @@ pub fn build_filter_expr(schema: &ModelSchema, f: &FilterSpec) -> Result<Option<
             if f.values.len() < 2 {
                 bail!("Filter op 'between' on '{}' requires 2 values [start, end].", f.column);
             }
-            let lo = format_dax_literal(&f.values[0], col_dt);
-            let hi = format_dax_literal(&f.values[1], col_dt);
+            let (mut a, mut b) = (f.values[0].trim(), f.values[1].trim());
+            let should_swap = match (a.parse::<f64>(), b.parse::<f64>()) {
+                (Ok(na), Ok(nb)) => na > nb,
+                _ => {
+                    let iso = |s: &str| {
+                        s.len() >= 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-'
+                    };
+                    iso(a) && iso(b) && a > b
+                }
+            };
+            if should_swap {
+                std::mem::swap(&mut a, &mut b);
+            }
+            let lo = format_dax_literal(a, col_dt);
+            let hi = format_dax_literal(b, col_dt);
             format!("FILTER(ALL({qt}[{c}]), {qt}[{c}] >= {lo} && {qt}[{c}] <= {hi})")
         }
         "contains" => {

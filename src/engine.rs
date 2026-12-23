@@ -2836,6 +2836,7 @@ impl RouterEngine {
 
         // 4. Single-shot parallel top-driver fan-out across candidate dimensions!
         let k = top_k.clamp(1, 25);
+        let explicit_decompose = canon_decompose.is_some();
         let candidates: Vec<String> = if let Some(col) = canon_decompose {
             vec![col]
         } else {
@@ -3059,6 +3060,20 @@ impl RouterEngine {
                 if map.is_empty() {
                     continue;
                 }
+                // Skip filter-insensitive dimensions (e.g. CALCULATE-overwritten Status/State columns
+                // that repeat the exact grand total on every row) so they never hijack YoY explain!
+                if !explicit_decompose && map.len() >= 2 && (total_num.abs() > 1e-9 || prev_num.abs() > 1e-9) {
+                    let repeats_both = map.values().all(|&(cur, prev)| {
+                        let cur_same = total_num.abs() <= 1e-9
+                            || ((cur - total_num).abs() / total_num.abs()) <= 0.001;
+                        let prev_same = prev_num.abs() <= 1e-9
+                            || ((prev - prev_num).abs() / prev_num.abs()) <= 0.001;
+                        cur_same && prev_same
+                    });
+                    if repeats_both {
+                        continue;
+                    }
+                }
                 let mut rows_v: Vec<(f64, Value)> = map
                     .into_iter()
                     .map(|(member, (cur, prev))| {
@@ -3175,6 +3190,7 @@ impl RouterEngine {
         let mut best_rows: Vec<Value> = Vec::new();
         let mut alternatives: Vec<String> = Vec::new();
         let mut all_dims: Vec<(f64, String, Vec<Value>)> = Vec::new();
+        let mut skipped_insensitive: Vec<String> = Vec::new();
 
         for (dim, res) in fan_results {
             if !res["ok"].as_bool().unwrap_or(false) {
@@ -3184,6 +3200,36 @@ impl RouterEngine {
                 continue;
             };
             if rows.is_empty() {
+                continue;
+            }
+            // Detect filter-insensitive dimensions (e.g. CALCULATE(..., State = "Open") repeating
+            // the exact grand total on every row): skip on auto-pick so valid additive dimensions win!
+            let all_repeat_total = rows.len() >= 2
+                && total_num.abs() > 1e-9
+                && rows.iter().all(|r| {
+                    let v = r.get(&measure.name).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    ((v - total_num).abs() / total_num.abs()) <= 0.001
+                });
+            if all_repeat_total {
+                if explicit_decompose {
+                    return Ok(attach_route(json!({
+                        "model": schema.model_name,
+                        "measure": measure.name,
+                        "expression": measure.expression,
+                        "additive": true,
+                        "value": cell_val,
+                        "contributors": {
+                            "skipped": true,
+                            "additive_check": "filter_insensitive",
+                            "reason": format!(
+                                "Column '{}' repeats total ({:.2}) on every row (likely overwritten by CALCULATE/ALL in the measure); choose a different decompose_by column.",
+                                dim, total_num
+                            )
+                        },
+                        "elapsed_ms": elapsed_ms(t0),
+                    })));
+                }
+                skipped_insensitive.push(dim);
                 continue;
             }
             // Mathematical sum-of-parts check: if a complete breakdown (rows < fetch_k) disagrees with total > 5%, flag non-additive!
@@ -3241,6 +3287,25 @@ impl RouterEngine {
                 best_dim = dim;
                 best_rows = formatted;
             }
+        }
+        if best_dim.is_empty() && !skipped_insensitive.is_empty() {
+            return Ok(attach_route(json!({
+                "model": schema.model_name,
+                "measure": measure.name,
+                "expression": measure.expression,
+                "additive": true,
+                "value": cell_val,
+                "contributors": {
+                    "skipped": true,
+                    "additive_check": "filter_insensitive",
+                    "reason": format!(
+                        "All tested candidate dimensions ({}) repeated total ({:.2}) on every row (likely overwritten by CALCULATE/ALL); specify a different decompose_by column.",
+                        skipped_insensitive.join(", "),
+                        total_num
+                    )
+                },
+                "elapsed_ms": elapsed_ms(t0),
+            })));
         }
         alternatives.retain(|d| d != &best_dim);
         all_dims.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
