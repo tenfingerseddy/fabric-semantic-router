@@ -132,10 +132,15 @@ pub fn validate_readonly_dax(dax: &str, schema: &ModelSchema) -> Result<()> {
                 && (compact.contains(&format!("[{m_compact}])"))
                     || compact.contains(&format!(",[{m_compact}]")));
             if sum_direct || sumx_wrap {
+                let source = if m.expression.trim().is_empty() {
+                    "auto-detected from measure name".to_string()
+                } else {
+                    format!("auto-detected from live DAX: {}", m.expression)
+                };
                 bail!(
-                    "Blocked illegal SUM/SUMX on non-additive measure '{}' (auto-detected from live DAX: {}). Evaluate [{}] directly instead.",
+                    "Blocked illegal SUM/SUMX on non-additive measure '{}' ({}). Evaluate [{}] directly instead.",
                     m.name,
-                    m.expression,
+                    source,
                     m.name
                 );
             }

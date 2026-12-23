@@ -1983,25 +1983,7 @@ impl RouterEngine {
                 let Some(real_vals) = prof["values"].as_array() else { continue };
                 let real_strs: Vec<&str> = real_vals.iter().filter_map(|v| v.as_str()).collect();
                 for v in &mut f.values {
-                    if real_strs.contains(&v.as_str()) {
-                        continue;
-                    }
-                    let vl = v.to_lowercase();
-                    // 1. Unique case-insensitive exact match ("north" -> "North")
-                    let exact_ci: Vec<&str> = real_strs.iter().copied().filter(|r| r.to_lowercase() == vl).collect();
-                    let matched = if exact_ci.len() == 1 {
-                        Some(exact_ci[0])
-                    } else {
-                        // 2. Unique substring match ("contoso" -> "Contoso Energy")
-                        let sub: Vec<&str> = real_strs.iter().copied().filter(|r| r.to_lowercase().contains(&vl)).collect();
-                        if sub.len() == 1 {
-                            Some(sub[0])
-                        } else {
-                            // 3. Vector Spotlight trigram fuzzy match ("regin-a" -> "Region-A", strictly user-scoped RLS cache)
-                            vector::best_vector_value_match(v, &real_strs)
-                        }
-                    };
-                    if let Some(mval) = matched {
+                    if let Some(mval) = match_filter_value(v, &real_strs) {
                         resolved_filters.push(json!({ "column": f.column, "from": v.clone(), "to": mval }));
                         *v = mval.to_string();
                     }
@@ -2151,6 +2133,16 @@ impl RouterEngine {
                 "rows": rows,
                 "elapsed_ms": elapsed_ms(t0),
             });
+            if rows.is_empty()
+                && spec.dax.is_none()
+                && spec.cross_model_filter.is_none()
+                && !spec.filters.is_empty()
+            {
+                let hints = self.cached_empty_filter_hints(&user_hash, &schema, &spec.filters);
+                if !hints.is_empty() {
+                    resp["filter_hints"] = json!(hints);
+                }
+            }
             if let Some(sums) = row_sums {
                 resp["returned_rows_sum"] = Value::Object(sums);
             }
@@ -2202,14 +2194,87 @@ impl RouterEngine {
             }
         };
 
-        let capped: Vec<Map<String, Value>> = rows.into_iter().take(spec.max_rows.clamp(1, 10_000)).collect();
-        let _ = self.cache.put_query_rows(
-            &user_hash,
-            &schema.model_id,
-            &schema.refresh_gen,
-            &dax_hash,
-            &capped,
-        );
+        let mut capped: Vec<Map<String, Value>> = rows.into_iter().take(spec.max_rows.clamp(1, 10_000)).collect();
+        let mut final_statement = statement;
+        let mut final_norm_dax = norm_dax;
+        let mut filter_hints: Vec<Value> = Vec::new();
+        let mut healed_from_empty = false;
+
+        // 2b. Lazy zero-row filter recovery (0 overhead when rows > 0):
+        //     If a structured filtered query returns 0 rows on a cold dim_cache, peek the string
+        //     `is` filter column(s) once (warming dim_cache): auto-heal unique matches like
+        //     "2009" -> "CY 2009" or "Cameras" -> "Cameras and camcorders" on Turn 1, or attach
+        //     compact `filter_hints` with valid_values when no unique match exists.
+        if capped.is_empty()
+            && spec.dax.is_none()
+            && spec.cross_model_filter.is_none()
+            && !spec.filters.is_empty()
+        {
+            let (healed_filters, new_resolved, hints) = self
+                .try_recover_empty_filters(&user_hash, &schema, &spec.filters)
+                .await;
+            if !new_resolved.is_empty() {
+                if let Ok((healed_dax, healed_stmt)) = build_structured_dax(
+                    &schema,
+                    &spec.measures,
+                    &spec.group_by,
+                    &healed_filters,
+                    spec.top,
+                    spec.sort_by.as_deref(),
+                    spec.descending,
+                    spec.max_rows,
+                ) {
+                    let h_norm = healed_dax.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let h_hash = sha256_hex(&h_norm);
+                    let h_rows_opt = if let Some(c_rows) = self.cache.get_query_rows(
+                        &user_hash,
+                        &schema.model_id,
+                        &schema.refresh_gen,
+                        &h_hash,
+                    ) {
+                        Some(c_rows)
+                    } else if let Ok(live_rows) = self
+                        .fabric
+                        .execute_dax(&schema.workspace_id, &schema.model_id, &healed_dax)
+                        .await
+                    {
+                        let h_capped: Vec<Map<String, Value>> = live_rows
+                            .into_iter()
+                            .take(spec.max_rows.clamp(1, 10_000))
+                            .collect();
+                        let _ = self.cache.put_query_rows(
+                            &user_hash,
+                            &schema.model_id,
+                            &schema.refresh_gen,
+                            &h_hash,
+                            &h_capped,
+                        );
+                        Some(h_capped)
+                    } else {
+                        None
+                    };
+                    if let Some(h_capped) = h_rows_opt {
+                        capped = h_capped;
+                        final_statement = healed_stmt;
+                        final_norm_dax = h_norm;
+                        resolved_filters.extend(new_resolved);
+                        healed_from_empty = true;
+                    }
+                }
+            } else {
+                filter_hints = hints;
+            }
+        }
+
+        if !healed_from_empty {
+            let _ = self.cache.put_query_rows(
+                &user_hash,
+                &schema.model_id,
+                &schema.refresh_gen,
+                &dax_hash,
+                &capped,
+            );
+        }
         let row_sums = compute_row_sums(&capped);
 
         let mut resp = json!({
@@ -2217,8 +2282,8 @@ impl RouterEngine {
             "model": schema.model_name,
             "workspace": schema.workspace_name,
             "refresh_gen": schema.refresh_gen,
-            "statement": statement,
-            "dax": norm_dax,
+            "statement": final_statement,
+            "dax": final_norm_dax,
             "cached": false,
             "row_count": capped.len(),
             "rows": capped,
@@ -2229,6 +2294,9 @@ impl RouterEngine {
         }
         if let Some(sums) = row_sums {
             resp["returned_rows_sum"] = Value::Object(sums);
+        }
+        if !filter_hints.is_empty() {
+            resp["filter_hints"] = json!(filter_hints);
         }
         if let Some(bf) = bridged_from {
             resp["bridged_from"] = json!(bf);
@@ -2249,6 +2317,151 @@ impl RouterEngine {
             resp["warnings"] = json!(warnings);
         }
         resp
+    }
+
+    fn cached_empty_filter_hints(
+        &self,
+        user_hash: &str,
+        schema: &ModelSchema,
+        filters: &[FilterSpec],
+    ) -> Vec<Value> {
+        let mut hints = Vec::new();
+        for f in filters.iter().take(3) {
+            if !f.op.eq_ignore_ascii_case("is") {
+                continue;
+            }
+            let Ok((ft, fc)) = split_table_column(&f.column) else { continue };
+            let Some(prof) = self
+                .cache
+                .get_dim_profile(user_hash, &schema.model_id, &schema.refresh_gen, &ft, &fc)
+            else {
+                continue;
+            };
+            if prof["truncated"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            let Some(vals) = prof["values"].as_array() else { continue };
+            let real_strs: Vec<&str> = vals.iter().filter_map(|v| v.as_str()).collect();
+            let unmatched: Vec<&String> = f
+                .values
+                .iter()
+                .filter(|v| !real_strs.contains(&v.as_str()))
+                .collect();
+            if !unmatched.is_empty() && !real_strs.is_empty() {
+                hints.push(json!({
+                    "column": f.column,
+                    "unmatched": unmatched,
+                    "valid_values": real_strs.into_iter().take(15).collect::<Vec<_>>(),
+                }));
+            }
+        }
+        hints
+    }
+
+    async fn try_recover_empty_filters(
+        &self,
+        user_hash: &str,
+        schema: &ModelSchema,
+        filters: &[FilterSpec],
+    ) -> (Vec<FilterSpec>, Vec<Value>, Vec<Value>) {
+        let mut healed = filters.to_vec();
+        let mut resolved = Vec::new();
+        let mut hints = Vec::new();
+
+        for f in healed.iter_mut().take(3) {
+            if !f.op.eq_ignore_ascii_case("is") {
+                continue;
+            }
+            let Ok((ft, fc)) = split_table_column(&f.column) else { continue };
+            let is_str_col = schema
+                .columns
+                .iter()
+                .find(|c| c.table.eq_ignore_ascii_case(&ft) && c.name.eq_ignore_ascii_case(&fc))
+                .map(|c| matches!(c.data_type.to_lowercase().as_str(), "string" | "text"))
+                .unwrap_or(false);
+            if !is_str_col {
+                continue;
+            }
+            let prof = if let Some(cached) = self
+                .cache
+                .get_dim_profile(user_hash, &schema.model_id, &schema.refresh_gen, &ft, &fc)
+            {
+                cached
+            } else {
+                match self.peek(&schema.model_name, &ft, &fc, None, 50).await {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                }
+            };
+            let truncated = prof["truncated"].as_bool().unwrap_or(false);
+            let real_strs: Vec<String> = prof["values"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let real_refs: Vec<&str> = real_strs.iter().map(String::as_str).collect();
+            let mut unmatched: Vec<String> = Vec::new();
+            let mut suggested: Vec<String> = Vec::new();
+
+            for v in &mut f.values {
+                if real_refs.contains(&v.as_str()) {
+                    continue;
+                }
+                if !truncated {
+                    if let Some(mval) = match_filter_value(v, &real_refs) {
+                        resolved.push(json!({ "column": f.column, "from": v.clone(), "to": mval }));
+                        *v = mval.to_string();
+                        continue;
+                    }
+                    unmatched.push(v.clone());
+                } else {
+                    // High-cardinality column: run bounded server-side CONTAINSSTRING peek
+                    if let Ok(sp) = self.peek(&schema.model_name, &ft, &fc, Some(v), 15).await {
+                        let svals: Vec<String> = sp["values"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if svals.len() == 1 {
+                            resolved.push(json!({ "column": f.column, "from": v.clone(), "to": svals[0] }));
+                            *v = svals[0].clone();
+                            continue;
+                        }
+                        if !svals.is_empty() {
+                            unmatched.push(v.clone());
+                            for sv in svals.into_iter().take(10) {
+                                if !suggested.contains(&sv) {
+                                    suggested.push(sv);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    unmatched.push(v.clone());
+                }
+            }
+            if !unmatched.is_empty() {
+                let valid = if !suggested.is_empty() {
+                    suggested
+                } else {
+                    real_strs.into_iter().take(15).collect()
+                };
+                if !valid.is_empty() {
+                    hints.push(json!({
+                        "column": f.column,
+                        "unmatched": unmatched,
+                        "valid_values": valid,
+                    }));
+                }
+            }
+        }
+        (healed, resolved, hints)
     }
 
     /// Tool 4: `explain` — single-shot parallel top-drivers breakdown, period-over-period variance
@@ -2559,9 +2772,14 @@ impl RouterEngine {
                     ont_safety.as_ref().map(|s| s.detected_by.as_str()).unwrap_or("steward")
                 )
             } else {
+                let source = if measure.expression.trim().is_empty() {
+                    "auto-detected from measure name".to_string()
+                } else {
+                    format!("auto-detected from DAX: {}", measure.expression)
+                };
                 format!(
-                    "'{}' is non-additive (auto-detected from DAX: {}). Parts do not sum to the total, so driver shares are refused to prevent misleading numbers.",
-                    measure.name, measure.expression
+                    "'{}' is non-additive ({}). Parts do not sum to the total, so driver shares are refused to prevent misleading numbers.",
+                    measure.name, source
                 )
             };
             let mut out = json!({
@@ -2876,6 +3094,10 @@ impl RouterEngine {
         }
 
         // 4b. Single-period parallel top-driver fan-out + mathematical sum-of-parts additivity check
+        // Fetch up to `fetch_k` (>= 25) rows so complete breakdowns on typical 6-24 member executive
+        // dimensions (e.g. Category, Region, Department) prove sum-of-parts additivity exactly
+        // (catching hidden-DAX DISTINCTCOUNT measures) while still returning only `top_k` rows.
+        let fetch_k = (k * 4).clamp(25, 100);
         let fan_futs = candidates.iter().map(|dim| {
             let spec = SingleQuerySpec {
                 model: schema.model_name.clone(),
@@ -2883,10 +3105,10 @@ impl RouterEngine {
                 group_by: vec![dim.clone()],
                 filters: filters.clone(),
                 cross_model_filter: None,
-                top: Some(k),
+                top: Some(fetch_k),
                 sort_by: Some(measure.name.clone()),
                 descending: true,
-                max_rows: k,
+                max_rows: fetch_k,
                 dax: None,
             };
             async move { (dim.clone(), self.run_one_query(spec, &[], None).await) }
@@ -2909,27 +3131,12 @@ impl RouterEngine {
             if rows.is_empty() {
                 continue;
             }
-            let mut formatted = Vec::new();
-            let mut covered = 0.0f64;
-            let (_, col_only) = split_table_column(&dim).unwrap_or_else(|_| (String::new(), dim.clone()));
-            for r in rows {
-                let member = r.get(&col_only).cloned().unwrap_or(Value::Null);
-                let val_v = r.get(&measure.name).cloned().unwrap_or(Value::Null);
-                let num = val_v.as_f64().unwrap_or(0.0);
-                let share = if total_num.abs() > 1e-9 {
-                    (num / total_num * 1000.0).round() / 10.0
-                } else {
-                    0.0
-                };
-                covered += num.abs();
-                formatted.push(json!({ "member": member, "value": val_v, "share_pct": share }));
-            }
-            // Mathematical sum-of-parts check: if a complete breakdown (rows < k) disagrees with total > 5%, flag non-additive!
+            // Mathematical sum-of-parts check: if a complete breakdown (rows < fetch_k) disagrees with total > 5%, flag non-additive!
             let signed_sum: f64 = rows
                 .iter()
                 .map(|r| r.get(&measure.name).and_then(|x| x.as_f64()).unwrap_or(0.0))
                 .sum();
-            if rows.len() < k
+            if rows.len() < fetch_k
                 && total_num.abs() > 1e-9
                 && ((signed_sum - total_num).abs() / total_num.abs()) > 0.05
             {
@@ -2949,6 +3156,21 @@ impl RouterEngine {
                     },
                     "elapsed_ms": elapsed_ms(t0),
                 })));
+            }
+            let mut formatted = Vec::new();
+            let mut covered = 0.0f64;
+            let (_, col_only) = split_table_column(&dim).unwrap_or_else(|_| (String::new(), dim.clone()));
+            for r in rows.iter().take(k) {
+                let member = r.get(&col_only).cloned().unwrap_or(Value::Null);
+                let val_v = r.get(&measure.name).cloned().unwrap_or(Value::Null);
+                let num = val_v.as_f64().unwrap_or(0.0);
+                let share = if total_num.abs() > 1e-9 {
+                    (num / total_num * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                covered += num.abs();
+                formatted.push(json!({ "member": member, "value": val_v, "share_pct": share }));
             }
             // Score: concentration in top-K with bonus for concise dimensions
             let coverage = if total_num.abs() > 1e-9 {
@@ -3300,6 +3522,33 @@ fn format_not_found(kind: &str, requested: &str, scope: &str, candidates: &[&str
     } else {
         format!("{kind} '{requested}' not found in '{scope}'.{hint} Available {label}: {listed}")
     }
+}
+
+fn match_filter_value<'a>(v: &str, real_strs: &[&'a str]) -> Option<&'a str> {
+    if real_strs.contains(&v) {
+        return None;
+    }
+    let vl = v.to_lowercase();
+    // 1. Unique case-insensitive exact match ("north" -> "North")
+    let exact_ci: Vec<&str> = real_strs
+        .iter()
+        .copied()
+        .filter(|r| r.to_lowercase() == vl)
+        .collect();
+    if exact_ci.len() == 1 {
+        return Some(exact_ci[0]);
+    }
+    // 2. Unique substring match ("2009" -> "CY 2009", "cameras" -> "Cameras and camcorders")
+    let sub: Vec<&str> = real_strs
+        .iter()
+        .copied()
+        .filter(|r| r.to_lowercase().contains(&vl))
+        .collect();
+    if sub.len() == 1 {
+        return Some(sub[0]);
+    }
+    // 3. Vector Spotlight trigram fuzzy match ("regin-a" -> "Region-A", strictly user-scoped RLS cache)
+    vector::best_vector_value_match(v, real_strs)
 }
 
 fn ws_name_matches(workspace_name: &str, ws_filter: Option<&str>) -> bool {

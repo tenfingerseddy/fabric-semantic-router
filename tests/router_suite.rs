@@ -4290,10 +4290,15 @@ async fn regression_live_discover_and_explain_hardening() {
                 }
                 if q.contains("INFO.VIEW.MEASURES") {
                     let rows = if ds == "sm-exp" {
-                        let mut ms: Vec<Value> = vec![json!({
-                            "[Table]": "Expenses", "[Name]": "Total Spend", "[Expression]": "SUM(Expenses[Amount])", "[IsHidden]": false
-                        })];
-                        for i in 1..=25 {
+                        let mut ms: Vec<Value> = vec![
+                            json!({
+                                "[Table]": "Expenses", "[Name]": "Total Spend", "[Expression]": "SUM(Expenses[Amount])", "[IsHidden]": false
+                            }),
+                            json!({
+                                "[Table]": "Expenses", "[Name]": "Active Spenders", "[Expression]": "", "[IsHidden]": false
+                            }),
+                        ];
+                        for i in 1..=24 {
                             ms.push(json!({
                                 "[Table]": "Expenses", "[Name]": format!("Expense KPI {i:02}"), "[Expression]": "SUM(Expenses[Amount])", "[IsHidden]": false
                             }));
@@ -4314,6 +4319,44 @@ async fn regression_live_discover_and_explain_hardening() {
                         json!([])
                     };
                     return Json(json!({ "results": [{ "tables": [{ "rows": rows }] }] })).into_response();
+                }
+                if q.contains("SUMMARIZE('Departments', 'Departments'[Department])") || q.contains("VALUES('Departments'[Department])") {
+                    return Json(json!({
+                        "results": [{ "tables": [{ "rows": [
+                            { "Departments[Department]": "Engineering" },
+                            { "Departments[Department]": "Marketing" }
+                        ] }] }]
+                    }))
+                    .into_response();
+                }
+                if q.contains("TREATAS({\"Eng\"}") || q.contains("TREATAS({\"Atlantis\"}") {
+                    return Json(json!({ "results": [{ "tables": [{ "rows": [] }] }] })).into_response();
+                }
+                if q.contains("TREATAS({\"Engineering\"}") {
+                    return Json(json!({
+                        "results": [{ "tables": [{ "rows": [{ "[Total Spend]": 600.0 }] }] }]
+                    }))
+                    .into_response();
+                }
+                if q.contains("[Active Spenders]") && q.contains("Departments'[Department]") {
+                    // 6 rows (> top_k=5) summing to 160 vs total 100: proves expanded fetch_k catches hidden-DAX DISTINCTCOUNT!
+                    return Json(json!({
+                        "results": [{ "tables": [{ "rows": [
+                            { "Departments[Department]": "D1", "[Active Spenders]": 40.0 },
+                            { "Departments[Department]": "D2", "[Active Spenders]": 35.0 },
+                            { "Departments[Department]": "D3", "[Active Spenders]": 30.0 },
+                            { "Departments[Department]": "D4", "[Active Spenders]": 25.0 },
+                            { "Departments[Department]": "D5", "[Active Spenders]": 15.0 },
+                            { "Departments[Department]": "D6", "[Active Spenders]": 15.0 }
+                        ] }] }]
+                    }))
+                    .into_response();
+                }
+                if q.contains("[Active Spenders]") {
+                    return Json(json!({
+                        "results": [{ "tables": [{ "rows": [{ "[Active Spenders]": 100.0 }] }] }]
+                    }))
+                    .into_response();
                 }
                 if q.contains("Time Intelligence'[Time Calculation]") {
                     return Json(json!({
@@ -4567,5 +4610,65 @@ async fn regression_live_discover_and_explain_hardening() {
     assert!(
         cg_q.get("returned_rows_sum").is_none(),
         "disconnected Calc Group query must omit returned_rows_sum instead of summing Current + PY + YoY %"
+    );
+
+    // 8. Cold-cache lazy zero-row filter recovery:
+    //    - Unique substring "Eng" auto-heals to "Engineering" on Turn 1 without prior peek
+    //    - Unmatched "Atlantis" returns filter_hints with real valid_values directly in query
+    let healed_q = eng
+        .query_batch(vec![SingleQuerySpec {
+            model: "SM_Expenses".into(),
+            measures: vec!["Total Spend".into()],
+            filters: vec![FilterSpec {
+                column: "Departments[Department]".into(),
+                values: vec!["Eng".into()],
+                op: "is".into(),
+            }],
+            max_rows: 10,
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(healed_q["ok"], true);
+    assert_eq!(healed_q["row_count"], 1, "cold-cache 'Eng' auto-heals and returns real data on Turn 1");
+    assert_eq!(healed_q["rows"][0]["Total Spend"], 600.0);
+    assert_eq!(healed_q["resolved_filters"][0]["to"], "Engineering");
+
+    let miss_q = eng
+        .query_batch(vec![SingleQuerySpec {
+            model: "SM_Expenses".into(),
+            measures: vec!["Total Spend".into()],
+            filters: vec![FilterSpec {
+                column: "Departments[Department]".into(),
+                values: vec!["Atlantis".into()],
+                op: "is".into(),
+            }],
+            max_rows: 10,
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(miss_q["ok"], true);
+    assert_eq!(miss_q["row_count"], 0);
+    let hints = miss_q["filter_hints"].as_array().expect("filter_hints attached on 0-row miss");
+    assert_eq!(hints[0]["column"], "Departments[Department]");
+    assert!(
+        hints[0]["valid_values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "Engineering"),
+        "filter_hints surfaces real valid_values"
+    );
+
+    // 9. Expanded fetch_k in single-period explain catches hidden-DAX DISTINCTCOUNT across 6-member dimension (> top_k=5)
+    let exp_dc = eng
+        .explain("SM_Expenses", "Active Spenders", vec![], vec![], None, 5)
+        .await
+        .unwrap();
+    assert_eq!(exp_dc["additive"], false, "6-row overlap caught as non-additive despite hidden DAX");
+    assert_eq!(
+        exp_dc["contributors"]["additive_check"], "failed_sum_of_parts",
+        "exact sum-of-parts refuses misleading shares"
     );
 }

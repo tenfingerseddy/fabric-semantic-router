@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.4.7 (2026-12-23)
+
+- Added lazy zero-row filter recovery in `query` (`src/engine.rs`) with zero overhead on non-empty queries: when a structured filtered query returns 0 rows on a cold `dim_cache`, it runs a single bounded `peek` on string `is` filter columns (including server-side `CONTAINSSTRING` search on high-cardinality columns), auto-heals unique matches on Turn 1 (such as `"2009"` -> `"CY 2009"` or `"Cameras"` -> `"Cameras and camcorders"`), and attaches compact `filter_hints` (`unmatched`, `valid_values`) when no unique match exists.
+- Expanded single-period `explain` breakdown fetch cap from `top_k` (`5`) to `(top_k * 4).clamp(25, 100)` while still returning only `top_k` rows in the response, enabling exact mathematical `failed_sum_of_parts` additivity checks on 6-to-24-member executive dimensions (catching hidden-DAX `DISTINCTCOUNT` overlap such as `# Customers` across `Product[Category]` with zero false positives on negative-offset additive measures).
+- Cleaned up non-additive error messages in `src/dax.rs` and `src/engine.rs` when `INFO.VIEW.MEASURES()` returns an empty DAX expression (`auto-detected from measure name` instead of a blank `DAX: ` suffix).
+
 ## v1.4.6 (2026-12-23)
 
 - Fixed `check_reachability` in `src/dax.rs` for measure-only display tables (such as `Key Measures`, `_Measures`, or `KPIs` with zero visible data columns and zero relationships): connected star-schema dimensions (`Product`, `Customer`, `Date`, `Store`) are now recognized as reachable while disconnected Calculation Group and parameter tables remain flagged. Eliminates false-positive relationship warnings in `query` and fixes `explain` on measure-table models (previously fell back to arbitrary first columns like `Customer[Name]` instead of executive axes like `Product[Category]` and `Customer[Country Region]`).
