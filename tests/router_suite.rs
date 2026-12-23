@@ -4671,4 +4671,77 @@ async fn regression_live_discover_and_explain_hardening() {
         exp_dc["contributors"]["additive_check"], "failed_sum_of_parts",
         "exact sum-of-parts refuses misleading shares"
     );
+
+    // 10. `peek` accepts Table[Column] in `column` or `table`, or bare unique column when `table` is empty
+    let p_qual = eng
+        .peek("SM_Expenses", "", "Departments[Department]", None, 10)
+        .await
+        .unwrap();
+    assert_eq!(p_qual["table"], "Departments");
+    assert_eq!(p_qual["column"], "Department");
+    let p_tbl_qual = eng
+        .peek("SM_Expenses", "Departments[Department]", "Department", None, 10)
+        .await
+        .unwrap();
+    assert_eq!(p_tbl_qual["table"], "Departments");
+    let p_bare = eng.peek("SM_Expenses", "", "Department", None, 10).await.unwrap();
+    assert_eq!(p_bare["table"], "Departments");
+
+    // 11. `query_batch` canonicalizes bare column shorthand before fusion so identical grains fuse into 1 call
+    let fused_short = eng
+        .query_batch(vec![
+            SingleQuerySpec {
+                model: "SM_Expenses".into(),
+                measures: vec!["Total Spend".into()],
+                group_by: vec!["Department".into()],
+                max_rows: 10,
+                ..Default::default()
+            },
+            SingleQuerySpec {
+                model: "SM_Expenses".into(),
+                measures: vec!["Expense KPI 01".into()],
+                group_by: vec!["Departments[Department]".into()],
+                max_rows: 10,
+                ..Default::default()
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        fused_short["fused_calls_saved"], 1,
+        "bare column shorthand 'Department' fuses with 'Departments[Department]'"
+    );
+
+    // 12. Blank comparison period in YoY `explain` skips redundant prev queries and surfaces comparison_warning
+    let yoy_blank_prev = eng
+        .explain(
+            "SM_Expenses",
+            "Total Spend",
+            vec![FilterSpec {
+                column: "Departments[Department]".into(),
+                values: vec!["Engineering".into()],
+                op: "is".into(),
+            }],
+            vec![FilterSpec {
+                column: "Departments[Department]".into(),
+                values: vec!["Atlantis".into()],
+                op: "is".into(),
+            }],
+            None,
+            5,
+        )
+        .await
+        .unwrap();
+    assert!(yoy_blank_prev["previous_value"].is_null());
+    assert!(
+        yoy_blank_prev["comparison_warning"]
+            .as_str()
+            .unwrap_or("")
+            .contains("blank/no data"),
+        "blank comparison period surfaces clear comparison_warning"
+    );
+    assert!(
+        yoy_blank_prev["comparison_filter_hints"].is_array(),
+        "blank comparison period forwards comparison_filter_hints"
+    );
 }

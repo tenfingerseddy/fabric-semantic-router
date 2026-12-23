@@ -1203,7 +1203,15 @@ impl RouterEngine {
         let cap = limit.clamp(1, 200);
 
         // Pre-flight table/column validation + case canonicalization (< 0.1 ms, zero wasted Fabric HTTP calls)
-        let (canon_table, canon_col) = resolve_schema_column(&schema, table, column)?;
+        // Also gracefully accepts Table[Column] in `column` or `table`, or bare unique column when `table` is empty.
+        let (canon_table, canon_col) = if column.contains('[') || table.trim().is_empty() {
+            resolve_column_spec(&schema, column)?
+        } else if table.contains('[') {
+            let (t, _) = split_table_column(table).unwrap_or_else(|_| (table.to_string(), String::new()));
+            resolve_schema_column(&schema, &t, column)?
+        } else {
+            resolve_schema_column(&schema, table, column)?
+        };
 
         let needle_opt = search.map(str::trim).filter(|s| !s.is_empty());
 
@@ -1369,16 +1377,38 @@ impl RouterEngine {
         }
 
         // Group same-grain, non-TOPN structured queries on the same model so they fuse into 1 HTTP call
-        // Canonicalize quotes, casing, group_by ordering, and filter ordering so semantically identical slices fuse cleanly
+        // Canonicalize quotes, casing, bare/shorthand column names, group_by ordering, and filter ordering
+        // so semantically identical slices fuse cleanly even when one slot uses shorthand ("Year", "Category").
         let mut groups: std::collections::BTreeMap<String, Vec<(usize, SingleQuerySpec)>> =
             std::collections::BTreeMap::new();
         let mut singles: Vec<(usize, SingleQuerySpec)> = Vec::new();
-        for (idx, spec) in specs.into_iter().enumerate() {
+        for (idx, mut spec) in specs.into_iter().enumerate() {
             if spec.dax.is_none()
                 && !spec.measures.is_empty()
                 && spec.top.is_none()
                 && spec.cross_model_filter.is_none()
             {
+                let m_needle = spec.model.trim().to_lowercase();
+                let schema_opt = all_models
+                    .iter()
+                    .find(|m| m.model_name.to_lowercase() == m_needle || m.model_id.to_lowercase() == m_needle);
+                if let Some(schema) = schema_opt {
+                    for g in &mut spec.group_by {
+                        if let Ok((ct, cc)) = resolve_column_spec(schema, g) {
+                            *g = format!("{ct}[{cc}]");
+                        }
+                    }
+                    for f in &mut spec.filters {
+                        if let Ok((ct, cc)) = resolve_column_spec(schema, &f.column) {
+                            f.column = format!("{ct}[{cc}]");
+                        }
+                    }
+                    if let Some(sb) = spec.sort_by.as_mut() {
+                        if let Ok((ct, cc)) = resolve_column_spec(schema, sb) {
+                            *sb = format!("{ct}[{cc}]");
+                        }
+                    }
+                }
                 let mut f_canon: Vec<(String, String, Vec<String>)> = spec
                     .filters
                     .iter()
@@ -2952,6 +2982,7 @@ impl RouterEngine {
 
         // 4a. Period-over-period variance driver attribution when `compare_filters` is provided!
         if !compare_filters.is_empty() {
+            let prev_is_blank = prev_val.is_null();
             let prev_num = prev_val.as_f64().unwrap_or(0.0);
             let total_delta = total_num - prev_num;
             let total_delta_pct = if prev_num.abs() > 1e-9 {
@@ -2984,11 +3015,17 @@ impl RouterEngine {
                     ..Default::default()
                 };
                 async move {
-                    let (rc, rp) = tokio::join!(
-                        self.run_one_query(s_cur, &[], None),
-                        self.run_one_query(s_prev, &[], None)
-                    );
-                    (dim.clone(), rc, rp)
+                    if prev_is_blank {
+                        // Comparison total is already blank/null: skip wasted per-dimension comparison queries
+                        let rc = self.run_one_query(s_cur, &[], None).await;
+                        (dim.clone(), rc, json!({ "ok": true, "rows": [] }))
+                    } else {
+                        let (rc, rp) = tokio::join!(
+                            self.run_one_query(s_cur, &[], None),
+                            self.run_one_query(s_prev, &[], None)
+                        );
+                        (dim.clone(), rc, rp)
+                    }
                 }
             });
             let var_results = join_all(var_futs).await;
@@ -3079,7 +3116,7 @@ impl RouterEngine {
             if !other_dimensions.is_empty() {
                 vd["other_dimensions"] = json!(other_dimensions);
             }
-            return Ok(attach_route(json!({
+            let mut out = json!({
                 "model": schema.model_name,
                 "measure": measure.name,
                 "expression": measure.expression,
@@ -3090,7 +3127,25 @@ impl RouterEngine {
                 "delta_pct": total_delta_pct,
                 "variance_drivers": vd,
                 "elapsed_ms": elapsed_ms(t0),
-            })));
+            });
+            if prev_is_blank {
+                let desc: Vec<String> = compare_filters
+                    .iter()
+                    .map(|f| format!("{} {} [{}]", f.column, f.op, f.values.join(", ")))
+                    .collect();
+                out["comparison_warning"] = json!(format!(
+                    "Comparison period ({}) returned blank/no data, so delta equals current_value; check compare_filters values or date coverage.",
+                    desc.join(" AND ")
+                ));
+                if let Some(hints) = prev_res_opt
+                    .as_ref()
+                    .and_then(|r| r.get("filter_hints"))
+                    .filter(|v| v.as_array().map(|a| !a.is_empty()).unwrap_or(false))
+                {
+                    out["comparison_filter_hints"] = hints.clone();
+                }
+            }
+            return Ok(attach_route(out));
         }
 
         // 4b. Single-period parallel top-driver fan-out + mathematical sum-of-parts additivity check

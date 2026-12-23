@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.4.8 (2026-12-24)
+
+- Canonicalized bare and shorthand column specs (`"Category"` -> `"Product[Category]"`, `"Year"` -> `"Date[Year]"`) inside `query_batch` before computing fusion keys so semantically identical same-grain slots fuse into 1 Fabric HTTP call (`fused_calls_saved >= 1`) even when one slot uses bare column shorthand.
+- Updated `peek` (`src/engine.rs`, `src/mcp.rs`) to accept `Table[Column]` in `column` or `table`, or a bare unique column name when `table` is empty/omitted, eliminating wasted retry turns when AI agents pass qualified column specs to `peek`.
+- Optimized blank-baseline YoY `explain` (`compare_filters` returning `null`): skips the 4 redundant per-dimension comparison queries (halving Fabric HTTP calls on blank baselines) and attaches a clear `comparison_warning` (plus `comparison_filter_hints` when available).
+
 ## v1.4.7 (2026-12-23)
 
 - Added lazy zero-row filter recovery in `query` (`src/engine.rs`) with zero overhead on non-empty queries: when a structured filtered query returns 0 rows on a cold `dim_cache`, it runs a single bounded `peek` on string `is` filter columns (including server-side `CONTAINSSTRING` search on high-cardinality columns), auto-heals unique matches on Turn 1 (such as `"2009"` -> `"CY 2009"` or `"Cameras"` -> `"Cameras and camcorders"`), and attaches compact `filter_hints` (`unmatched`, `valid_values`) when no unique match exists.

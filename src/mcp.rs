@@ -219,9 +219,7 @@ async fn dispatch_tool(engine: &RouterEngine, name: &str, args: Value) -> Result
             let model = args["model"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("missing 'model'"))?;
-            let table = args["table"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("missing 'table'"))?;
+            let table = args["table"].as_str().unwrap_or("");
             let column = args["column"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("missing 'column'"))?;
