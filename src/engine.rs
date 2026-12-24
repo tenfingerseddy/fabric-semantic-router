@@ -2526,12 +2526,6 @@ impl RouterEngine {
         } else {
             (self.resolve_model(model_name).await?, None)
         };
-        let attach_route = |mut v: Value| -> Value {
-            if let Some(ref via) = routed_model_via {
-                v["routed_model_via"] = json!(via);
-            }
-            v
-        };
         let target_name = self
             .resolve_measure_name(&schema, measure_name)
             .await
@@ -2600,6 +2594,26 @@ impl RouterEngine {
             .and_then(|o| o.values().next())
             .cloned()
             .unwrap_or(Value::Null);
+
+        let mut explain_resolved_filters: Vec<Value> = Vec::new();
+        for src in std::iter::once(&cell_res).chain(prev_res_opt.iter()) {
+            if let Some(arr) = src["resolved_filters"].as_array() {
+                for item in arr {
+                    if !explain_resolved_filters.contains(item) {
+                        explain_resolved_filters.push(item.clone());
+                    }
+                }
+            }
+        }
+        let attach_route = |mut v: Value| -> Value {
+            if let Some(ref via) = routed_model_via {
+                v["routed_model_via"] = json!(via);
+            }
+            if !explain_resolved_filters.is_empty() {
+                v["resolved_filters"] = json!(explain_resolved_filters);
+            }
+            v
+        };
 
         // 2. If blank/null, run parallel leave-one-out why-is-this-blank diagnosis!
         if cell_val.is_null() {
@@ -2859,6 +2873,28 @@ impl RouterEngine {
         let candidates: Vec<String> = if let Some(col) = canon_decompose {
             vec![col]
         } else {
+            // Skip columns already pinned to a single value by `filters` (they would only echo 1 row at 100%!)
+            let pinned_cols: std::collections::HashSet<String> = filters
+                .iter()
+                .filter(|f| {
+                    let op = f.op.trim().to_lowercase();
+                    (op.is_empty() || op == "is") && f.values.len() == 1
+                })
+                .filter(|f| {
+                    if compare_filters.is_empty() {
+                        true
+                    } else {
+                        compare_filters.iter().any(|cf| {
+                            let cop = cf.op.trim().to_lowercase();
+                            (cop.is_empty() || cop == "is")
+                                && cf.column.eq_ignore_ascii_case(&f.column)
+                                && cf.values.len() == 1
+                                && cf.values[0].eq_ignore_ascii_case(&f.values[0])
+                        })
+                    }
+                })
+                .map(|f| f.column.to_lowercase())
+                .collect();
             let mut ranked: Vec<(u8, String, String)> = schema
                 .columns
                 .iter()
@@ -2880,6 +2916,7 @@ impl RouterEngine {
                         && !nl.ends_with("key")
                         && !nl.ends_with("code")
                         && !nl.ends_with("number")
+                        && !pinned_cols.contains(&format!("{}[{}]", c.table, c.name).to_lowercase())
                 })
                 .filter_map(|c| {
                     let col = format!("{}[{}]", quote_table(&c.table), c.name);
@@ -3123,7 +3160,13 @@ impl RouterEngine {
                 rows_v.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
                 let top_sum: f64 = rows_v.iter().take(k).map(|x| x.0).sum();
                 let cov = top_sum / total_delta.abs().max(1.0)
-                    + if rows_v.len() >= 2 && rows_v.len() <= 12 { 0.2 } else { 0.0 };
+                    + if rows_v.len() >= 2 && rows_v.len() <= 12 {
+                        0.2
+                    } else if rows_v.len() == 1 {
+                        -0.5
+                    } else {
+                        0.0
+                    };
                 let top_rows: Vec<Value> = rows_v.into_iter().take(k).map(|x| x.1).collect();
                 alternatives.push(dim.clone());
                 all_dims.push((cov, dim.clone(), top_rows.clone()));
@@ -3298,7 +3341,14 @@ impl RouterEngine {
             } else {
                 0.0
             };
-            let score = coverage + if rows.len() >= 2 && rows.len() <= 10 { 0.2 } else { 0.0 };
+            let score = coverage
+                + if rows.len() >= 2 && rows.len() <= 10 {
+                    0.2
+                } else if rows.len() == 1 {
+                    -0.5
+                } else {
+                    0.0
+                };
             alternatives.push(dim.clone());
             all_dims.push((score, dim.clone(), formatted.clone()));
             if score > best_score {

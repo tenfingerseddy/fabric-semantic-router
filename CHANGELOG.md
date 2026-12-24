@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.4.11 (2026-12-24)
+
+- Improved filtered drill-down `explain` (`src/engine.rs`): skipped columns already pinned to a single value by `filters` so `explain` never wastes a breakdown query echoing `100.0%` on the filtered column and instead drills directly into deeper dimensions (such as `Product[Brand]` and `Product[Subcategory]` when filtering `Product[Category]`).
+- Demoted trivial 1-member breakdowns (`rows.len() == 1`, such as parent hierarchy echoes like `Continent = North America: 100%` when filtering `Country = United States`) behind multi-member business dimensions in both single-period and YoY `explain`.
+- Forwarded auto-healed `resolved_filters` onto `explain` responses so transparent filter spelling resolutions (such as `"Appliances"` -> `"Home Appliances"`) are visible to AI agents and users.
+
 ## v1.4.10 (2026-12-24)
 
 - Fixed duplicate metric, concept, and link ID collisions in `draft_from_models` (`src/ontology.rs`) when real enterprise models define symbol-variant measures (such as `# New Customers` vs `% New Customers`, or `Sales YoY` vs `Sales YoY %` vs `# Sales YoY %`): colliding slugs now disambiguate semantically (`_count`, `_pct`, `_amt`, then `_2`, `_3`) while non-colliding names keep their exact existing IDs, so `discover --draft-ontology` passes `validate` and OneLake `publish` cleanly on wide enterprise workspaces.

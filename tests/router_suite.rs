@@ -4282,6 +4282,7 @@ async fn regression_live_discover_and_explain_hardening() {
                             { "[Table]": "Dates", "[Name]": "Day Name", "[DataType]": "String", "[IsHidden]": false, "[IsKey]": false },
                             { "[Table]": "Departments", "[Name]": "DeptKey", "[DataType]": "Int64", "[IsHidden]": true, "[IsKey]": true },
                             { "[Table]": "Departments", "[Name]": "Department", "[DataType]": "String", "[IsHidden]": false, "[IsKey]": false },
+                            { "[Table]": "Departments", "[Name]": "Team", "[DataType]": "String", "[IsHidden]": false, "[IsKey]": false },
                             { "[Table]": "Time Intelligence", "[Name]": "Time Calculation", "[DataType]": "String", "[IsHidden]": false, "[IsKey]": false }
                         ])
                     } else {
@@ -4338,6 +4339,15 @@ async fn regression_live_discover_and_explain_hardening() {
                 }
                 if q.contains("TREATAS({\"Eng\"}") || q.contains("TREATAS({\"Atlantis\"}") {
                     return Json(json!({ "results": [{ "tables": [{ "rows": [] }] }] })).into_response();
+                }
+                if q.contains("TREATAS({\"Engineering\"}") && q.contains("Departments'[Team]") {
+                    return Json(json!({
+                        "results": [{ "tables": [{ "rows": [
+                            { "Departments[Team]": "Platform", "[Total Spend]": 360.0 },
+                            { "Departments[Team]": "Data", "[Total Spend]": 240.0 }
+                        ] }] }]
+                    }))
+                    .into_response();
                 }
                 if q.contains("TREATAS({\"Engineering\"}") {
                     return Json(json!({
@@ -4870,5 +4880,31 @@ async fn regression_live_discover_and_explain_hardening() {
             .unwrap_or("")
             .contains("non-numeric"),
         "non-numeric measure returns clear skip reason"
+    );
+
+    // 18. Filtered drill-down `explain` skips pinned single-value filter column `Departments[Department]`,
+    //     drills into `Departments[Team]`, and forwards `resolved_filters` when "Eng" auto-heals to "Engineering"
+    let exp_drill = eng
+        .explain(
+            "SM_Expenses",
+            "Total Spend",
+            vec![FilterSpec {
+                column: "Departments[Department]".into(),
+                values: vec!["Eng".into()],
+                op: "is".into(),
+            }],
+            vec![],
+            None,
+            5,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        exp_drill["contributors"]["dimension"], "'Departments'[Team]",
+        "filtered explain skips pinned Departments[Department] and drills into Departments[Team]"
+    );
+    assert_eq!(
+        exp_drill["resolved_filters"][0]["to"], "Engineering",
+        "explain surfaces auto-healed resolved_filters"
     );
 }
