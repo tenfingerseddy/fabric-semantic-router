@@ -5007,4 +5007,172 @@ async fn regression_live_discover_and_explain_hardening() {
         huge_q["models"][0]["tables"].as_array().unwrap().len() < 25,
         "discover(query) on >20-table model prunes irrelevant tables"
     );
+
+    // 21. Non-additive detection catches percentile/median names & prefix-anchored descriptions with 0 false positives
+    use open_fabric_ontology::dax::is_non_additive_with_desc;
+    assert!(is_non_additive_with_desc("Refresh Duration P50 Seconds", "", "#,0", ""));
+    assert!(is_non_additive_with_desc("Refresh Duration P90 Seconds", "", "#,0", ""));
+    assert!(is_non_additive_with_desc("Latency Percentage", "", "0.0", ""));
+    assert!(is_non_additive_with_desc(
+        "# Customers",
+        "",
+        "#,0",
+        "Distinct customers with sales in context."
+    ));
+    assert!(
+        !is_non_additive_with_desc(
+            "Refreshes With A Measured Duration",
+            "",
+            "#,0",
+            "Finished refresh requests carrying a duration this product can measure, which is the population the two refresh percentiles are taken over."
+        ),
+        "additive count whose description mentions another measure's percentile must remain additive"
+    );
+    assert!(
+        !is_non_additive_with_desc(
+            "Runs Failed",
+            "",
+            "#,0",
+            "Runs whose status read as failed. Failed and cancelled are two distinct states."
+        ),
+        "additive count whose second sentence mentions distinct states must remain additive"
+    );
+
+    // 22. suggest_similar preserves % symbol intent on typo recovery
+    let pct_hits = suggest_similar(
+        "Background %",
+        &[
+            "Background colour",
+            "Background row count",
+            "Background detail count",
+            "Background billable CU %",
+            "Background % (Item history page)",
+        ],
+        3,
+    );
+    assert!(
+        pct_hits.iter().any(|h| h.contains('%')),
+        "suggest_similar('Background %') must surface % measures (got: {pct_hits:?})"
+    );
+    assert_eq!(
+        pct_hits[0], "Background % (Item history page)",
+        "exact prefix % match should rank #1"
+    );
+
+    // 23. Multi-fact star-schema explain prioritizes conformed dimensions (in_degree > 0) over unrelated
+    // fact/simulation tables and deduplicates repeated Region concepts across tables
+    let star_dax_app = Router::new().route(
+        "/v1.0/myorg/groups/ws-star/datasets/sm-star/executeQueries",
+        post(|Json(body): Json<Value>| async move {
+            let dax = body["queries"][0]["query"].as_str().unwrap_or("");
+            let rows = if dax.contains("Workspace Name") {
+                vec![
+                    json!({ "Workspace[Workspace Name]": "Analytics", "[Total Refreshes]": 300.0 }),
+                    json!({ "Workspace[Workspace Name]": "Finance", "[Total Refreshes]": 200.0 }),
+                ]
+            } else if dax.contains("Item Type Name") {
+                vec![
+                    json!({ "Item[Item Type Name]": "SemanticModel", "[Total Refreshes]": 350.0 }),
+                    json!({ "Item[Item Type Name]": "Lakehouse", "[Total Refreshes]": 150.0 }),
+                ]
+            } else if dax.contains("Capacity[SKU]") || dax.contains("'Capacity'[SKU]") {
+                vec![
+                    json!({ "Capacity[SKU]": "F64", "[Total Refreshes]": 400.0 }),
+                    json!({ "Capacity[SKU]": "F32", "[Total Refreshes]": 100.0 }),
+                ]
+            } else if dax.contains("Region") {
+                vec![
+                    json!({ "Region": "AustraliaEast", "[Total Refreshes]": 500.0 }),
+                ]
+            } else {
+                vec![json!({ "[Total Refreshes]": 500.0 })]
+            };
+            Json(json!({ "results": [{ "tables": [{ "rows": rows }] }] }))
+        }),
+    );
+    let star_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let star_base = format!("http://{}", star_listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(star_listener, star_dax_app).await.unwrap(); });
+
+    let star_schema = ModelSchema {
+        workspace_id: "ws-star".into(),
+        workspace_name: "Star WS".into(),
+        model_id: "sm-star".into(),
+        model_name: "MultiFact_SM".into(),
+        refresh_gen: "g1".into(),
+        tables: vec![
+            TableMeta { name: "Operations Measures".into(), description: "".into(), is_hidden: false },
+            TableMeta { name: "Workspace".into(), description: "".into(), is_hidden: false },
+            TableMeta { name: "Item".into(), description: "".into(), is_hidden: false },
+            TableMeta { name: "Capacity".into(), description: "".into(), is_hidden: false },
+            TableMeta { name: "Fact Refreshes".into(), description: "".into(), is_hidden: false },
+            TableMeta { name: "Fact Cost".into(), description: "".into(), is_hidden: false },
+            TableMeta { name: "Fact Simulation".into(), description: "".into(), is_hidden: false },
+        ],
+        columns: vec![
+            ColumnMeta { table: "Workspace".into(), name: "Workspace Name".into(), data_type: "String".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Item".into(), name: "Item Type Name".into(), data_type: "String".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Capacity".into(), name: "Region".into(), data_type: "String".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Capacity".into(), name: "SKU".into(), data_type: "String".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Fact Cost".into(), name: "Cost Region".into(), data_type: "String".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Fact Simulation".into(), name: "Sim Region".into(), data_type: "String".into(), description: "".into(), is_hidden: false, is_key: false },
+        ],
+        measures: vec![
+            MeasureMeta {
+                table: "Operations Measures".into(),
+                name: "Total Refreshes".into(),
+                expression: "".into(),
+                format_string: "#,0".into(),
+                description: "Finished refresh requests.".into(),
+                display_folder: "".into(),
+                is_hidden: false,
+                additive: true,
+            },
+        ],
+        relationships: vec![
+            RelationshipMeta { from_table: "Fact Refreshes".into(), from_column: "WsId".into(), to_table: "Workspace".into(), to_column: "WsId".into(), is_active: true, cross_filtering: "OneDirection".into() },
+            RelationshipMeta { from_table: "Fact Refreshes".into(), from_column: "ItemId".into(), to_table: "Item".into(), to_column: "ItemId".into(), is_active: true, cross_filtering: "OneDirection".into() },
+            RelationshipMeta { from_table: "Fact Refreshes".into(), from_column: "CapId".into(), to_table: "Capacity".into(), to_column: "CapId".into(), is_active: true, cross_filtering: "OneDirection".into() },
+            RelationshipMeta { from_table: "Fact Cost".into(), from_column: "CapId".into(), to_table: "Capacity".into(), to_column: "CapId".into(), is_active: true, cross_filtering: "OneDirection".into() },
+            RelationshipMeta { from_table: "Fact Simulation".into(), from_column: "WsId".into(), to_table: "Workspace".into(), to_column: "WsId".into(), is_active: true, cross_filtering: "OneDirection".into() },
+        ],
+    };
+    let star_cache = Arc::new(LocalCache::open_memory().unwrap());
+    let star_auth = AuthProvider::with_static_token(FabricClient::build_http_client().unwrap(), "tok", "star-user");
+    let star_uh = star_auth.user_hash().await.unwrap();
+    star_cache.upsert_model(&star_uh, &star_schema).unwrap();
+    let star_eng = RouterEngine::new(
+        FabricClient::with_bases(
+            FabricClient::build_http_client().unwrap(),
+            star_auth,
+            &format!("{star_base}/v1"),
+            &format!("{star_base}/v1.0/myorg"),
+        ),
+        star_cache,
+        Some("Star WS".into()),
+    );
+    let star_exp = star_eng.explain("MultiFact_SM", "Total Refreshes", vec![], vec![], None, 5).await.unwrap();
+    let chosen_dim = star_exp["contributors"]["dimension"].as_str().unwrap_or("");
+    let all_dims: Vec<String> = std::iter::once(chosen_dim.to_string())
+        .chain(
+            star_exp["contributors"]["alternatives"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(ToString::to_string)),
+        )
+        .collect();
+    assert!(
+        !all_dims.iter().any(|d| d.contains("Fact Cost") || d.contains("Fact Simulation")),
+        "explain must pick conformed star-schema dimensions over unrelated fact/simulation tables (got: {all_dims:?})"
+    );
+    let region_count = all_dims.iter().filter(|d| d.to_lowercase().contains("region")).count();
+    assert!(
+        region_count <= 1,
+        "explain must deduplicate repeated Region concepts across tables (got: {all_dims:?})"
+    );
+    assert!(
+        chosen_dim.contains("Workspace Name") || chosen_dim.contains("Item Type Name") || chosen_dim.contains("SKU"),
+        "multi-row conformed dimension should outrank single-row Region echo (got: {chosen_dim})"
+    );
 }

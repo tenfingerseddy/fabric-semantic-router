@@ -963,6 +963,12 @@ pub fn suggest_similar<'a>(needle: &str, candidates: &[&'a str], limit: usize) -
         return Vec::new();
     }
     let norm_needle = trimmed.to_lowercase();
+    let needle_words: Vec<&str> = norm_needle
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 2)
+        .collect();
+    let want_pct = norm_needle.contains('%');
+    let want_hash = norm_needle.starts_with('#');
     let qv = encode_trigrams(trimmed);
     let mut scored: Vec<(usize, &'a str, f64)> = candidates
         .iter()
@@ -973,6 +979,14 @@ pub fn suggest_similar<'a>(needle: &str, candidates: &[&'a str], limit: usize) -
             let nc = cand.to_lowercase();
             if nc.contains(&norm_needle) || norm_needle.contains(&nc) {
                 sim += 0.18;
+            }
+            if !needle_words.is_empty() && needle_words.iter().all(|w| nc.contains(w)) {
+                sim += 0.12;
+                if (want_pct && cand.contains('%')) || (want_hash && cand.starts_with('#')) {
+                    sim += 0.20;
+                }
+            } else if (want_pct && cand.contains('%')) || (want_hash && cand.starts_with('#')) {
+                sim += 0.08;
             }
             if sim >= 0.25 {
                 Some((i, cand, sim))

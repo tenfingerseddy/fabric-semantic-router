@@ -1096,7 +1096,7 @@ impl RouterEngine {
                         });
                         let effective_additive = ov_safety
                             .map(|om| om.safety.additivity == "additive")
-                            .unwrap_or(x.additive);
+                            .unwrap_or_else(|| crate::dax::is_measure_additive(x));
                         let mut mobj = json!({
                             "name": x.name,
                             "table": x.table,
@@ -2151,7 +2151,7 @@ impl RouterEngine {
                     .measures
                     .iter()
                     .find(|m| m.name.eq_ignore_ascii_case(mname))
-                    .map(|m| m.additive)
+                    .map(crate::dax::is_measure_additive)
                     .unwrap_or(false);
                 if !schema_add {
                     continue;
@@ -2807,7 +2807,7 @@ impl RouterEngine {
                 "model": schema.model_name,
                 "measure": measure.name,
                 "expression": measure.expression,
-                "additive": measure.additive,
+                "additive": crate::dax::is_measure_additive(&measure),
                 "value": Value::Null,
                 "culprit_filters": culprit_filters,
                 "blank_diagnosis": checks,
@@ -2870,7 +2870,7 @@ impl RouterEngine {
                 }
             }
         }
-        if !measure.additive || overlay_non_additive {
+        if !crate::dax::is_measure_additive(&measure) || overlay_non_additive {
             let reason = if overlay_non_additive {
                 format!(
                     "'{}' is marked non_additive in the Virtual Ontology ({}). Parts do not sum to the total, so driver shares are refused.",
@@ -2879,7 +2879,7 @@ impl RouterEngine {
                 )
             } else {
                 let source = if measure.expression.trim().is_empty() {
-                    "auto-detected from measure name".to_string()
+                    "auto-detected from measure name/description".to_string()
                 } else {
                     format!("auto-detected from DAX: {}", measure.expression)
                 };
@@ -2938,7 +2938,24 @@ impl RouterEngine {
                 })
                 .map(|f| f.column.to_lowercase())
                 .collect();
-            let mut ranked: Vec<(u8, String, String)> = schema
+            // Star-schema topology: conformed dimension tables sit on the `to_table` ("one") side
+            // of active relationships (`in_degree > 0`), whereas fact/simulation tables have `in_degree == 0`.
+            let mut in_degree: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            for r in &schema.relationships {
+                if r.is_active {
+                    *in_degree.entry(r.to_table.to_lowercase()).or_insert(0) += 1;
+                }
+            }
+            let has_non_time_star_dims = schema.columns.iter().any(|c| {
+                let dl = c.data_type.to_lowercase();
+                if c.is_hidden || c.is_key || !(dl == "string" || dl == "text") {
+                    return false;
+                }
+                let tl = c.table.to_lowercase();
+                in_degree.get(&tl).copied().unwrap_or(0) > 0
+                    && !is_time_column(&schema, &format!("{}[{}]", quote_table(&c.table), c.name))
+            });
+            let mut ranked: Vec<(u8, usize, String, String, String)> = schema
                 .columns
                 .iter()
                 .filter(|c| {
@@ -2956,6 +2973,7 @@ impl RouterEngine {
                         && !is_noisy_text
                         && (dl == "string" || dl == "text")
                         && !nl.ends_with("id")
+                        && !nl.ends_with("identifier")
                         && !nl.ends_with("key")
                         && !nl.ends_with("code")
                         && !nl.ends_with("number")
@@ -2970,11 +2988,15 @@ impl RouterEngine {
                     if !check_reachability(&schema, std::slice::from_ref(&measure.name), std::slice::from_ref(&col)).is_empty() {
                         return None;
                     }
+                    let tl = c.table.to_lowercase();
                     let nl = c.name.to_lowercase();
-                    let is_dim = !c.table.eq_ignore_ascii_case(&measure.table);
+                    let tbl_in_deg = in_degree.get(&tl).copied().unwrap_or(0);
+                    let is_dim = !c.table.eq_ignore_ascii_case(&measure.table)
+                        && (!has_non_time_star_dims || tbl_in_deg > 0);
                     let is_primary_exec = matches!(nl.as_str(), "region" | "category" | "segment" | "department")
                         || nl.ends_with(" category")
                         || nl.ends_with("_category")
+                        || nl.ends_with(" category name")
                         || nl.ends_with(" region")
                         || nl.ends_with(" segment")
                         || nl.ends_with(" department");
@@ -2987,6 +3009,8 @@ impl RouterEngine {
                             | "subcategory"
                             | "division"
                             | "type"
+                            | "kind"
+                            | "sku"
                             | "status"
                             | "group"
                             | "group_name"
@@ -3006,11 +3030,25 @@ impl RouterEngine {
                             | "expense_type"
                             | "business unit"
                             | "business_unit"
+                            | "workspace name"
+                            | "capacity name"
+                            | "operation name"
                     ) || nl.ends_with(" type")
                         || nl.ends_with("_type")
+                        || nl.ends_with(" type name")
+                        || nl.ends_with(" kind")
+                        || nl.ends_with("_kind")
+                        || nl.ends_with(" state")
+                        || nl.ends_with(" state name")
+                        || nl.ends_with(" status")
+                        || nl.ends_with(" status name")
                         || nl.ends_with(" group")
                         || nl.ends_with(" brand");
-                    let is_high_card_name = nl.ends_with("name") && !nl.contains("month") && !nl.contains("day");
+                    let is_high_card_name = nl.ends_with("name")
+                        && !is_primary_exec
+                        && !is_secondary_exec
+                        && !nl.contains("month")
+                        && !nl.contains("day");
                     let prio = if is_time {
                         6
                     } else {
@@ -3023,46 +3061,53 @@ impl RouterEngine {
                             _ => 5,
                         }
                     };
-                    Some((prio, c.table.to_lowercase(), col))
+                    Some((prio, tbl_in_deg, tl, dim_concept(&c.name), col))
                 })
                 .collect();
-            ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+            ranked.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.4.cmp(&b.4)));
             // Never let time columns (e.g. Dates[Day Name]) hijack single-period driver explains
             // when any non-time business dimension exists
-            let ranked: Vec<(u8, String, String)> = if ranked.iter().any(|r| r.0 < 6) {
+            let ranked: Vec<(u8, usize, String, String, String)> = if ranked.iter().any(|r| r.0 < 6) {
                 ranked.into_iter().filter(|r| r.0 < 6).collect()
             } else {
                 ranked
             };
-            // Pick 1 executive dimension (prio <= 1) per distinct table first, then remaining executive
-            // dimensions, before ever falling back to lower-priority or fact-table columns
+            // Pick 1 executive dimension (prio <= 1) per distinct table AND distinct concept first
+            // (so 3-4 duplicate Region columns across tables never starve Workspace/Item/SKU/Category),
+            // then remaining executive dimensions with distinct concepts, before falling back.
             let mut cols: Vec<String> = Vec::with_capacity(4);
             let mut used_tables: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for (prio, tbl, col) in &ranked {
+            let mut used_concepts: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (prio, _, tbl, concept, col) in &ranked {
                 if cols.len() >= 4 || *prio > 1 {
                     break;
                 }
-                if used_tables.insert(tbl.clone()) {
+                if !used_tables.contains(tbl) && !used_concepts.contains(concept) {
+                    used_tables.insert(tbl.clone());
+                    used_concepts.insert(concept.clone());
                     cols.push(col.clone());
                 }
             }
-            for (prio, _, col) in &ranked {
+            for (prio, _, tbl, concept, col) in &ranked {
                 if cols.len() >= 4 || *prio > 1 {
                     break;
                 }
-                if !cols.contains(col) {
+                if !cols.contains(col) && used_concepts.insert(concept.clone()) {
+                    used_tables.insert(tbl.clone());
                     cols.push(col.clone());
                 }
             }
-            for (_, tbl, col) in &ranked {
+            for (_, _, tbl, concept, col) in &ranked {
                 if cols.len() >= 4 {
                     break;
                 }
-                if used_tables.insert(tbl.clone()) && !cols.contains(col) {
+                if !cols.contains(col) && !used_tables.contains(tbl) && !used_concepts.contains(concept) {
+                    used_tables.insert(tbl.clone());
+                    used_concepts.insert(concept.clone());
                     cols.push(col.clone());
                 }
             }
-            for (_, _, col) in ranked {
+            for (_, _, _, _, col) in ranked {
                 if cols.len() >= 4 {
                     break;
                 }
@@ -3728,7 +3773,8 @@ fn resolve_schema_column(schema: &ModelSchema, table: &str, column: &str) -> Res
 
 fn format_not_found(kind: &str, requested: &str, scope: &str, candidates: &[&str]) -> String {
     let suggestions = vector::suggest_similar(requested, candidates, 3);
-    let hint = if suggestions.is_empty() {
+    let has_suggestions = !suggestions.is_empty();
+    let hint = if !has_suggestions {
         String::new()
     } else {
         let quoted: Vec<String> = suggestions.into_iter().map(|s| format!("'{s}'")).collect();
@@ -3741,7 +3787,7 @@ fn format_not_found(kind: &str, requested: &str, scope: &str, candidates: &[&str
         "Table" => "tables",
         _ => "options",
     };
-    let cap = 25usize;
+    let cap = if has_suggestions { 10usize } else { 25usize };
     let listed = if candidates.len() > cap {
         format!("{}, ... (+{} more)", candidates[..cap].join(", "), candidates.len() - cap)
     } else {
@@ -3812,6 +3858,53 @@ fn filter_by_ws(models: Vec<ModelSchema>, ws_filter: Option<&str>) -> Vec<ModelS
         }
         None => models,
     }
+}
+
+/// Canonical business concept for deduplicating auto-picked `explain` dimensions across tables
+/// (e.g. `Cost Region`, `F0 Region`, `Region without default` all map to `"region"`).
+fn dim_concept(col_name: &str) -> String {
+    let tokens: Vec<String> = col_name
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if tokens.is_empty() {
+        return col_name.to_lowercase();
+    }
+    let head = if tokens.len() >= 2 && tokens.last().map(String::as_str) == Some("name") {
+        &tokens[..tokens.len() - 1]
+    } else {
+        &tokens[..]
+    };
+    for concept in [
+        "region",
+        "country",
+        "state",
+        "continent",
+        "city",
+        "category",
+        "subcategory",
+        "segment",
+        "department",
+        "channel",
+        "brand",
+        "status",
+        "sku",
+        "workspace",
+        "operation",
+        "capacity",
+    ] {
+        if head.last().map(String::as_str) == Some(concept)
+            || head.first().map(String::as_str) == Some(concept)
+        {
+            return concept.to_string();
+        }
+    }
+    if matches!(head.last().map(String::as_str), Some("type" | "kind")) {
+        return head.join(" ");
+    }
+    head.join(" ")
 }
 
 fn elapsed_ms(t0: Instant) -> f64 {

@@ -71,8 +71,30 @@ pub fn is_non_additive(name: &str, expression: &str, format_string: &str) -> boo
         return true;
     }
     let nl = name.to_lowercase();
-    for cue in ["average ", "avg ", " ratio", " rate", " per ", "margin", "median", "distinct "] {
-        if nl.contains(cue) || nl.starts_with(cue.trim()) && (nl.contains("average") || nl.contains("avg ")) {
+    if nl.contains("margin") || nl.contains(" per ") {
+        return true;
+    }
+    for tok in nl.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if matches!(
+            tok,
+            "average"
+                | "avg"
+                | "ratio"
+                | "rate"
+                | "median"
+                | "percentile"
+                | "percentage"
+                | "pct"
+                | "p50"
+                | "p75"
+                | "p90"
+                | "p95"
+                | "p99"
+                | "distinct"
+                | "stdev"
+                | "stddev"
+                | "rank"
+        ) {
             return true;
         }
     }
@@ -102,6 +124,74 @@ pub fn is_non_additive(name: &str, expression: &str, format_string: &str) -> boo
     }
     // Check raw division operator between bracketed/parenthesized operands
     u.contains("]/") || u.contains("] /") || u.contains(")/") || u.contains(") /")
+}
+
+/// Extended non-additive detector that also inspects the measure description when Fabric
+/// masks `Expression` for read-only users (e.g. `"Distinct customers..."`, `"The median duration..."`).
+/// Anchored to the opening definition sentence to avoid false positives when an additive count's
+/// description merely references another measure's percentile or distinct states.
+pub fn is_non_additive_with_desc(
+    name: &str,
+    expression: &str,
+    format_string: &str,
+    description: &str,
+) -> bool {
+    if is_non_additive(name, expression, format_string) {
+        return true;
+    }
+    if expression.trim().is_empty() && !description.trim().is_empty() {
+        let dl: String = description
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        let first_sent = dl.split('.').next().unwrap_or(&dl);
+        let lead: String = first_sent.chars().take(48).collect();
+        for prefix in [
+            "distinct ",
+            "the distinct ",
+            "count of distinct ",
+            "number of distinct ",
+            "unique count",
+            "median ",
+            "the median ",
+            "percentile ",
+            "the percentile ",
+            "average ",
+            "the average ",
+            "mean ",
+            "the mean ",
+            "ratio of ",
+            "the ratio of ",
+            "percentage of ",
+            "the percentage of ",
+            "percent of ",
+            "share of ",
+            "the share of ",
+        ] {
+            if dl.starts_with(prefix) {
+                return true;
+            }
+        }
+        if lead.contains("percentile")
+            && !first_sent.contains("not a percentile")
+            && !first_sent.contains("never a percentile")
+        {
+            return true;
+        }
+        if first_sent.contains(" per unit")
+            || first_sent.contains(" as a percent")
+            || first_sent.contains("a ratio of ")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Effective additivity check for a discovered (or cached) `MeasureMeta`.
+pub fn is_measure_additive(m: &crate::fabric::MeasureMeta) -> bool {
+    m.additive && !is_non_additive_with_desc(&m.name, &m.expression, &m.format_string, &m.description)
 }
 
 /// Strip leading whitespace and DAX comments (`-- ...`, `// ...`, `/* ... */`) before checking prefix.

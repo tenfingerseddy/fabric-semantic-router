@@ -369,13 +369,19 @@ impl FabricClient {
                 let name = str_field(&r, &["Name"])?;
                 let expression = str_field(&r, &["Expression"]).unwrap_or_default();
                 let format_string = str_field(&r, &["FormatString"]).unwrap_or_default();
-                let additive = !crate::dax::is_non_additive(&name, &expression, &format_string);
+                let description = str_field(&r, &["Description"]).unwrap_or_default();
+                let additive = !crate::dax::is_non_additive_with_desc(
+                    &name,
+                    &expression,
+                    &format_string,
+                    &description,
+                );
                 Some(MeasureMeta {
                     table,
                     name,
                     expression,
                     format_string,
-                    description: str_field(&r, &["Description"]).unwrap_or_default(),
+                    description,
                     display_folder: str_field(&r, &["DisplayFolder"]).unwrap_or_default(),
                     is_hidden: bool_field(&r, &["IsHidden"]),
                     additive,

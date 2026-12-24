@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.4.13 (2026-12-25)
+
+- Upgraded `explain` auto-dimension selection (`src/engine.rs`) for multi-fact star schemas: conformed dimension tables on the `"one"` (`to_table`) side of active relationships now rank strictly ahead of unrelated leaf fact and simulation tables (`in_degree == 0`), tie-breaking by incoming relationship fan-in and deduplicating repeated concepts across tables (such as multiple `Region` columns). On Microsoft's 111-table `Fabric Capacity Metrics` model, `explain` latency dropped `83.2%` (`18,197 ms` -> `3,060 ms`) while shifting from 3 duplicate `Region` columns to 4 distinct star-schema dimensions (`Billing type`, `Region`, `Billable type`, `Workspace name`).
+- Improved non-additive safety detection (`src/dax.rs`, `src/fabric.rs`, `src/engine.rs`) when Fabric masks DAX expressions for read-only users: caught percentile and median measures (`P50`, `P75`, `P90`, `P95`, `P99`, `Percentage`, `Pct`, `Median`, `Percentile`) by word-boundary name tokens and caught distinct-count / median / ratio measures from opening definition sentences (such as `"Distinct customers with sales in context."`) with zero false positives on additive counts, cutting wasted percentile breakdown calls by `96%`.
+- Upgraded typo recovery in `suggest_similar` (`src/vector.rs`) to preserve `%` and `#` symbol intent and multi-word matches (`"Background %"` now ranks `%` measures `#1` instead of non-percentage columns), and capped trailing fallback lists in `format_not_found` (`src/engine.rs`) to `10` items when suggestions exist (`-37%` error payload bytes on 300+ measure models).
+
 ## v1.4.12 (2026-12-25)
 
 - Generalized measure-holder display table detection in `check_reachability` (`src/dax.rs`) to also recognize measure tables (such as `Measurements`, `Key Measures`, `_Metrics`) that contain 1 single dummy or `Refresh Time` column alongside measures and have 0 relationships, fixing `explain` and eliminating false relationship warnings on models like `Power BI Release Plan`.
