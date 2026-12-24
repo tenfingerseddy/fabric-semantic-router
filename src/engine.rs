@@ -2758,6 +2758,25 @@ impl RouterEngine {
             })));
         }
 
+        // 2b. Short-circuit non-numeric text/date/boolean measures (0 wasted breakdown HTTP calls)
+        if !cell_val.is_number() {
+            return Ok(attach_route(json!({
+                "model": schema.model_name,
+                "measure": measure.name,
+                "expression": measure.expression,
+                "additive": false,
+                "value": cell_val,
+                "contributors": {
+                    "skipped": true,
+                    "reason": format!(
+                        "'{}' returned a non-numeric value; driver share decomposition only applies to numeric measures.",
+                        measure.name
+                    )
+                },
+                "elapsed_ms": elapsed_ms(t0),
+            })));
+        }
+
         // 3. Refuse misleading sum-of-parts breakdown on non-additive ratios/distinct counts (model OR ontology overlay)
         //    and block time-axis breakdown on semi_additive_time measures!
         let ont_safety = self.ontology_metric_safety(&schema.model_id, &measure.name).await;

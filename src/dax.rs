@@ -104,6 +104,26 @@ pub fn is_non_additive(name: &str, expression: &str, format_string: &str) -> boo
     u.contains("]/") || u.contains("] /") || u.contains(")/") || u.contains(") /")
 }
 
+/// Strip leading whitespace and DAX comments (`-- ...`, `// ...`, `/* ... */`) before checking prefix.
+fn strip_leading_dax_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--").or_else(|| s.strip_prefix("//")) {
+            s = match rest.find('\n') {
+                Some(idx) => &rest[idx + 1..],
+                None => "",
+            };
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = match rest.find("*/") {
+                Some(idx) => &rest[idx + 2..],
+                None => return s,
+            };
+        } else {
+            return s;
+        }
+    }
+}
+
 /// Guard raw DAX so only read-only EVALUATE/DEFINE queries run and illegal ratio SUMs are blocked.
 pub fn validate_readonly_dax(dax: &str, schema: &ModelSchema) -> Result<()> {
     let trimmed = dax.trim();
@@ -111,7 +131,8 @@ pub fn validate_readonly_dax(dax: &str, schema: &ModelSchema) -> Result<()> {
         bail!("DAX query is empty");
     }
     let up = trimmed.to_uppercase();
-    if !(up.starts_with("EVALUATE") || up.starts_with("DEFINE")) {
+    let effective = strip_leading_dax_comments(trimmed).to_uppercase();
+    if !(effective.starts_with("EVALUATE") || effective.starts_with("DEFINE")) {
         bail!("Only read-only EVALUATE or DEFINE...EVALUATE DAX queries are allowed.");
     }
     for forbidden in ["<CREATE", "<ALTER", "<DELETE", "<REFRESH", "DROP TABLE", "DELETE FROM"] {

@@ -4301,8 +4301,11 @@ async fn regression_live_discover_and_explain_hardening() {
                             json!({
                                 "[Table]": "Expenses", "[Name]": "Open Claims", "[Expression]": "", "[IsHidden]": false
                             }),
+                            json!({
+                                "[Table]": "Expenses", "[Name]": "Top Vendor Label", "[Expression]": "", "[IsHidden]": false
+                            }),
                         ];
-                        for i in 1..=23 {
+                        for i in 1..=22 {
                             ms.push(json!({
                                 "[Table]": "Expenses", "[Name]": format!("Expense KPI {i:02}"), "[Expression]": "SUM(Expenses[Amount])", "[IsHidden]": false
                             }));
@@ -4339,6 +4342,12 @@ async fn regression_live_discover_and_explain_hardening() {
                 if q.contains("TREATAS({\"Engineering\"}") {
                     return Json(json!({
                         "results": [{ "tables": [{ "rows": [{ "[Total Spend]": 600.0 }] }] }]
+                    }))
+                    .into_response();
+                }
+                if q.contains("[Top Vendor Label]") {
+                    return Json(json!({
+                        "results": [{ "tables": [{ "rows": [{ "[Top Vendor Label]": "Acme Corp, Globex" }] }] }]
                     }))
                     .into_response();
                 }
@@ -4819,5 +4828,47 @@ async fn regression_live_discover_and_explain_hardening() {
     assert!(
         rev_num.contains(">= 2024 && 'Date'[Year] <= 2025"),
         "reversed numeric between bounds swap cleanly (got {rev_num})"
+    );
+
+    // 15. `draft_from_models` deduplicates symbol-colliding metric slugs (# New Customers vs % New Customers,
+    //     Sales YoY vs Sales YoY % vs # Sales YoY %) so `validate_ontology` passes with 0 errors
+    let mut dup_schema = sales_schema.clone();
+    dup_schema.measures = vec![
+        MeasureMeta { table: "Sales".into(), name: "# New Customers".into(), expression: "DISTINCTCOUNT(Sales[CustomerKey])".into(), format_string: "".into(), description: "Count".into(), display_folder: "".into(), is_hidden: false, additive: false },
+        MeasureMeta { table: "Sales".into(), name: "% New Customers".into(), expression: "DIVIDE([# New Customers], 100)".into(), format_string: "".into(), description: "Pct".into(), display_folder: "".into(), is_hidden: false, additive: false },
+        MeasureMeta { table: "Sales".into(), name: "Sales YoY".into(), expression: "SUM(Sales[NetSalesAmount])".into(), format_string: "".into(), description: "Amt".into(), display_folder: "".into(), is_hidden: false, additive: true },
+        MeasureMeta { table: "Sales".into(), name: "Sales YoY %".into(), expression: "DIVIDE([Sales YoY], 100)".into(), format_string: "".into(), description: "Pct".into(), display_folder: "".into(), is_hidden: false, additive: false },
+        MeasureMeta { table: "Sales".into(), name: "# Sales YoY %".into(), expression: "DIVIDE(1, 2)".into(), format_string: "".into(), description: "Count pct".into(), display_folder: "".into(), is_hidden: false, additive: false },
+    ];
+    let (draft_dup, _) = draft_from_models(&[dup_schema.clone()], None);
+    let val_dup = validate_ontology(&draft_dup);
+    assert!(val_dup.ok, "symbol-variant measures draft valid ontology with 0 duplicate IDs: {val_dup:?}");
+    let dup_ids: Vec<&str> = draft_dup.metrics.iter().map(|m| m.id.as_str()).collect();
+    assert!(dup_ids.contains(&"metric.new_customers_count"));
+    assert!(dup_ids.contains(&"metric.new_customers_pct"));
+    assert!(dup_ids.contains(&"metric.sales_yoy"));
+    assert!(dup_ids.contains(&"metric.sales_yoy_pct"));
+    assert!(dup_ids.contains(&"metric.sales_yoy_count_pct"));
+
+    // 16. Leading DAX comments (--, //, /* */) pass read-only validation; mutating commands stay blocked
+    assert!(validate_readonly_dax("-- Top regions\nEVALUATE ROW(\"v\", [Sales YoY])", &dup_schema).is_ok());
+    assert!(validate_readonly_dax("// Top regions\nEVALUATE ROW(\"v\", [Sales YoY])", &dup_schema).is_ok());
+    assert!(validate_readonly_dax("/* header */\nDEFINE MEASURE Sales[X] = 1\nEVALUATE ROW(\"v\", [X])", &dup_schema).is_ok());
+    assert!(validate_readonly_dax("-- trick\nDROP TABLE Sales", &dup_schema).is_err());
+
+    // 17. Non-numeric scalar measure short-circuits in `explain` without wasting breakdown queries
+    let exp_text = eng
+        .explain("SM_Expenses", "Top Vendor Label", vec![], vec![], None, 5)
+        .await
+        .unwrap();
+    assert_eq!(exp_text["additive"], false);
+    assert_eq!(exp_text["value"], "Acme Corp, Globex");
+    assert_eq!(exp_text["contributors"]["skipped"], true);
+    assert!(
+        exp_text["contributors"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("non-numeric"),
+        "non-numeric measure returns clear skip reason"
     );
 }

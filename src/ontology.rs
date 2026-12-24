@@ -484,6 +484,8 @@ pub fn draft_from_models(
     let chains = discover_parent_chains(live_models);
     let mut concepts_out: Vec<OntologyConcept> = Vec::new();
     let mut links_out: Vec<OntologyLink> = Vec::new();
+    let mut used_concept_ids: HashSet<String> = HashSet::new();
+    let mut used_link_ids: HashSet<String> = HashSet::new();
 
     for key_col in shared_keys.keys() {
         let concept_name = key_col
@@ -491,7 +493,13 @@ pub fn draft_from_models(
             .trim_end_matches("Key")
             .trim_end_matches("Code");
         let cname = if concept_name.is_empty() { key_col.as_str() } else { concept_name };
-        let cid = format!("concept.{}", slug(cname));
+        let base_cid = format!("concept.{}", slug(cname));
+        let mut cid = base_cid.clone();
+        let mut c_seq = 2usize;
+        while !used_concept_ids.insert(cid.clone()) {
+            cid = format!("{base_cid}_{c_seq}");
+            c_seq += 1;
+        }
 
         if let Some(cert) = existing_concepts
             .get(cid.as_str())
@@ -538,7 +546,13 @@ pub fn draft_from_models(
             // Pairwise auto links anchored to first model binding
             let anchor = &bindings[0];
             for other in bindings.iter().skip(1) {
-                let lid = format!("link.{}.{}.{}", slug(cname), slug(&anchor.model_id), slug(&other.model_id));
+                let base_lid = format!("link.{}.{}.{}", slug(cname), slug(&anchor.model_id), slug(&other.model_id));
+                let mut lid = base_lid.clone();
+                let mut l_seq = 2usize;
+                while !used_link_ids.insert(lid.clone()) {
+                    lid = format!("{base_lid}_{l_seq}");
+                    l_seq += 1;
+                }
                 if let Some(cert_link) = existing_links
                     .get(lid.as_str())
                     .filter(|l| l.state == "certified" || l.locked)
@@ -608,10 +622,39 @@ pub fn draft_from_models(
         }
     }
 
+    // Count base metric slug collisions (e.g. "# New Customers" vs "% New Customers",
+    // "Sales YoY" vs "Sales YoY %" vs "# Sales YoY %") so auto-drafted ontologies NEVER emit duplicate IDs.
+    let mut slug_counts: HashMap<String, usize> = HashMap::new();
+    for entries in grouped_measures.values() {
+        let s = slug(&entries[0].1.name);
+        *slug_counts.entry(s).or_insert(0) += 1;
+    }
+
+    let mut used_metric_ids: HashSet<String> = HashSet::new();
     let mut metrics_out: Vec<OntologyMetric> = Vec::new();
     for (mkey, entries) in grouped_measures {
         let canonical_name = entries[0].1.name.clone();
-        let mid = format!("metric.{}", slug(&canonical_name));
+        let base_slug = slug(&canonical_name);
+        let mut slug_suffix = base_slug.clone();
+        if slug_counts.get(&base_slug).copied().unwrap_or(0) > 1 {
+            if canonical_name.contains('#') {
+                slug_suffix.push_str("_count");
+            }
+            if canonical_name.contains('%') {
+                slug_suffix.push_str("_pct");
+            }
+            if canonical_name.contains('$') {
+                slug_suffix.push_str("_amt");
+            }
+        }
+        let candidate_mid = format!("metric.{slug_suffix}");
+        let mut mid = candidate_mid.clone();
+        let mut m_seq = 2usize;
+        while !used_metric_ids.insert(mid.clone()) {
+            mid = format!("{candidate_mid}_{m_seq}");
+            m_seq += 1;
+        }
+        let gap_slug = mid.strip_prefix("metric.").unwrap_or(&slug_suffix).to_string();
         let is_conflict = conflict_names.contains(&mkey);
 
         // Preserve human-certified or locked metric and check for DAX/schema hash drift!
@@ -625,7 +668,7 @@ pub fn draft_from_models(
                     if let Some(prev_hash) = &b.dax_hash {
                         if prev_hash != &cur_dax_hash {
                             gaps.push(OntologyGap {
-                                id: format!("gap.stale.{}", slug(&canonical_name)),
+                                id: format!("gap.stale.{gap_slug}"),
                                 kind: "stale_binding".into(),
                                 severity: "high".into(),
                                 impact_score: 85.0,
@@ -658,7 +701,7 @@ pub fn draft_from_models(
 
         if first_desc.is_empty() {
             gaps.push(OntologyGap {
-                id: format!("gap.desc.{}", slug(&canonical_name)),
+                id: format!("gap.desc.{gap_slug}"),
                 kind: "missing_description".into(),
                 severity: "low".into(),
                 impact_score: 20.0,
@@ -682,7 +725,7 @@ pub fn draft_from_models(
             let mut opts: Vec<String> = model_names.iter().map(|mn| format!("Use {mn} as official")).collect();
             opts.push("Keep both separate".into());
             gaps.push(OntologyGap {
-                id: format!("gap.conflict.{}", slug(&canonical_name)),
+                id: format!("gap.conflict.{gap_slug}"),
                 kind: "kpi_conflict".into(),
                 severity: "high".into(),
                 impact_score: 95.0,

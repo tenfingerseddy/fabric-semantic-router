@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.4.10 (2026-12-24)
+
+- Fixed duplicate metric, concept, and link ID collisions in `draft_from_models` (`src/ontology.rs`) when real enterprise models define symbol-variant measures (such as `# New Customers` vs `% New Customers`, or `Sales YoY` vs `Sales YoY %` vs `# Sales YoY %`): colliding slugs now disambiguate semantically (`_count`, `_pct`, `_amt`, then `_2`, `_3`) while non-colliding names keep their exact existing IDs, so `discover --draft-ontology` passes `validate` and OneLake `publish` cleanly on wide enterprise workspaces.
+- Short-circuited non-numeric scalar measures (text labels, dates, booleans) in `explain` (`src/engine.rs`) with `0` wasted breakdown queries instead of running 4 parallel dimension scans and reporting `additive: true` with `0.0%` shares.
+- Updated `validate_readonly_dax` (`src/dax.rs`) to strip leading DAX comments (`--`, `//`, `/* ... */`) before checking the `EVALUATE` / `DEFINE` read-only prefix so commented read-only DAX queries succeed on Turn 1.
+
 ## v1.4.9 (2026-12-24)
 
 - Fixed `explain` (`src/engine.rs`) on `CALCULATE`-filtered measures (such as `Open Promises` with `CALCULATE(..., State = "Open")`): when a candidate dimension repeats the exact grand total on every row (`all_repeat_total`), `explain` now skips that filter-insensitive column on auto-pick (both single-period and YoY) so valid additive dimensions (`Region`, `Segment`, `AccountType`) succeed instead of falsely marking the entire measure non-additive; explicit `decompose_by` on a filter-insensitive column returns a clear `filter_insensitive` explanation.
