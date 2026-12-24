@@ -4907,4 +4907,104 @@ async fn regression_live_discover_and_explain_hardening() {
         exp_drill["resolved_filters"][0]["to"], "Engineering",
         "explain surfaces auto-healed resolved_filters"
     );
+
+    // 19. Measure-holder display table with 1 visible "Refresh Time" column (`Measurements`, 0 relationships)
+    //     still allows connected star-schema dimensions in `check_reachability`
+    let mut refresh_mt = measure_table_schema.clone();
+    refresh_mt.tables.push(TableMeta { name: "Measurements".into(), description: "".into(), is_hidden: false });
+    refresh_mt.columns.push(ColumnMeta {
+        table: "Measurements".into(),
+        name: "Refresh Time".into(),
+        data_type: "DateTime".into(),
+        description: "".into(),
+        is_hidden: false,
+        is_key: false,
+    });
+    refresh_mt.measures.push(MeasureMeta {
+        table: "Measurements".into(),
+        name: "Total Features".into(),
+        expression: "".into(),
+        format_string: "".into(),
+        description: "".into(),
+        display_folder: "".into(),
+        is_hidden: false,
+        additive: true,
+    });
+    assert!(
+        check_reachability(
+            &refresh_mt,
+            &["Total Features".into()],
+            &["Product[Category]".into(), "Customer[Continent]".into()],
+        )
+        .is_empty(),
+        "Measurements table with 1 visible Refresh Time column recognizes connected star-schema dimensions"
+    );
+
+    // 20. Single massive model (>20 tables, >40 measures) caps unfiltered discover and prunes tables on query
+    let mut huge_tables = Vec::new();
+    let mut huge_cols = Vec::new();
+    let mut huge_measures = Vec::new();
+    for i in 1..=25 {
+        let tname = if i == 1 { "CapacityOps".to_string() } else { format!("Table_{i:02}") };
+        huge_tables.push(TableMeta { name: tname.clone(), description: "".into(), is_hidden: false });
+        huge_cols.push(ColumnMeta {
+            table: tname,
+            name: if i == 1 { "Operation".into() } else { format!("Col_{i:02}") },
+            data_type: "String".into(),
+            description: "".into(),
+            is_hidden: false,
+            is_key: false,
+        });
+    }
+    for i in 1..=50 {
+        huge_measures.push(MeasureMeta {
+            table: "CapacityOps".into(),
+            name: if i == 1 { "Background CU".into() } else { format!("Metric {i:02}") },
+            expression: "SUM(CapacityOps[Val])".into(),
+            format_string: "".into(),
+            description: "".into(),
+            display_folder: "".into(),
+            is_hidden: false,
+            additive: true,
+        });
+    }
+    let huge_schema = ModelSchema {
+        workspace_id: "ws-huge".into(),
+        workspace_name: "Huge Single Model WS".into(),
+        model_id: "sm-huge".into(),
+        model_name: "Huge Metrics".into(),
+        refresh_gen: "g1".into(),
+        tables: huge_tables,
+        columns: huge_cols,
+        measures: huge_measures,
+        relationships: vec![],
+    };
+    let huge_cache = Arc::new(LocalCache::open_memory().unwrap());
+    let huge_auth = AuthProvider::with_static_token(FabricClient::build_http_client().unwrap(), "tok", "huge-user");
+    let huge_uh = huge_auth.user_hash().await.unwrap();
+    huge_cache.upsert_model(&huge_uh, &huge_schema).unwrap();
+    let huge_eng = RouterEngine::new(
+        FabricClient::with_bases(
+            FabricClient::build_http_client().unwrap(),
+            huge_auth,
+            &format!("{base}/v1"),
+            &format!("{base}/v1.0/myorg"),
+        ),
+        huge_cache,
+        Some("Huge Single Model WS".into()),
+    );
+    let huge_disc = huge_eng.discover(None, None, false).await.unwrap();
+    assert_eq!(huge_disc["models"][0]["measure_count"], 50);
+    assert_eq!(huge_disc["models"][0]["measures"].as_array().unwrap().len(), 40);
+    assert_eq!(huge_disc["models"][0]["measures_truncated"], true);
+    assert_eq!(huge_disc["models"][0]["columns_omitted"], true);
+    assert!(huge_disc["models"][0].get("columns_by_table").is_none());
+
+    let huge_q = huge_eng.discover(Some("Background CU Operation"), None, false).await.unwrap();
+    assert_eq!(huge_q["models"][0]["tables_pruned"], true);
+    assert_eq!(huge_q["models"][0]["table_count"], 25);
+    assert!(
+        huge_q["models"][0]["tables"].as_array().unwrap().len() < 25,
+        "discover(query) on >20-table model prunes irrelevant tables"
+    );
 }

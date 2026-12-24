@@ -229,9 +229,38 @@ pub fn check_reachability(
         if rel_tables.contains(&tbl.to_lowercase()) {
             return false;
         }
-        !schema.columns.iter().any(|c| {
-            !c.is_hidden && !c.name.starts_with("RowNumber-") && c.table.eq_ignore_ascii_case(tbl)
-        })
+        let vis_cols: Vec<&str> = schema
+            .columns
+            .iter()
+            .filter(|c| {
+                !c.is_hidden
+                    && !c.name.starts_with("RowNumber-")
+                    && c.table.eq_ignore_ascii_case(tbl)
+            })
+            .map(|c| c.name.as_str())
+            .collect();
+        if vis_cols.is_empty() {
+            return true;
+        }
+        // Also recognize measure-folder display tables (e.g. "Measurements", "Key Measures", "_Metrics")
+        // that hold 1 single dummy/refresh timestamp column alongside measures and have 0 relationships.
+        if vis_cols.len() == 1
+            && schema.measures.iter().any(|m| m.table.eq_ignore_ascii_case(tbl))
+        {
+            let tl = tbl.to_lowercase();
+            let cl = vis_cols[0].to_lowercase();
+            let tbl_looks_measures = tl.contains("measure")
+                || tl.contains("metric")
+                || tl.contains("kpi");
+            let col_looks_dummy = cl.contains("refresh")
+                || cl.contains("dummy")
+                || cl == "column1"
+                || cl == "column"
+                || cl == "value"
+                || cl == "blank";
+            return tbl_looks_measures || col_looks_dummy;
+        }
+        false
     };
 
     let mut warnings = Vec::new();

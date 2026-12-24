@@ -207,7 +207,7 @@ async fn http_ont_search(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let eng = scoped_engine(&eng, &headers);
     let q = body["query"].as_str().unwrap_or("");
-    let limit = body["limit"].as_u64().unwrap_or(20) as usize;
+    let limit = body["limit"].as_u64().unwrap_or(10) as usize;
     eng.ontology_search(q, body["kind"].as_str(), limit)
         .await
         .map(Json)

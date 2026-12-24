@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.4.12 (2026-12-25)
+
+- Generalized measure-holder display table detection in `check_reachability` (`src/dax.rs`) to also recognize measure tables (such as `Measurements`, `Key Measures`, `_Metrics`) that contain 1 single dummy or `Refresh Time` column alongside measures and have 0 relationships, fixing `explain` and eliminating false relationship warnings on models like `Power BI Release Plan`.
+- Prevented token explosions on massive single-model workspaces (`> 20` tables or `> 40` measures, such as Microsoft's 87-table / 327-measure `Fabric Capacity Metrics` model): unfiltered `discover` now caps single-model measure previews at `40` (`measures_truncated: true`) and omits verbose `columns_by_table` (`columns_omitted: true`) when `> 20` tables exist, while `discover(query)` prunes `tables` down to query-relevant tables (`tables_pruned: true`, `table_count: N`).
+- Aligned HTTP sidecar `POST /v1/ontology/search` default `limit` (`10`) with MCP `ontology_search` in `src/http.rs`.
+
 ## v1.4.11 (2026-12-24)
 
 - Improved filtered drill-down `explain` (`src/engine.rs`): skipped columns already pinned to a single value by `filters` so `explain` never wastes a breakdown query echoing `100.0%` on the filtered column and instead drills directly into deeper dimensions (such as `Product[Brand]` and `Product[Subcategory]` when filtering `Product[Category]`).

@@ -1001,7 +1001,15 @@ impl RouterEngine {
         let include_cols = model_needle.is_some() || query_clean.is_some() || display_models.len() == 1;
         let multi_unfiltered =
             query_clean.is_none() && model_needle.is_none() && display_models.len() > 1;
-        let measure_preview_cap: Option<usize> = if multi_unfiltered { Some(15) } else { None };
+        let single_unfiltered =
+            query_clean.is_none() && model_needle.is_none() && display_models.len() == 1;
+        let measure_preview_cap: Option<usize> = if multi_unfiltered {
+            Some(15)
+        } else if single_unfiltered {
+            Some(40)
+        } else {
+            None
+        };
         let top_model_score = display_models
             .first()
             .and_then(|m| pruned_by_model.get(&m.model_id))
@@ -1042,7 +1050,10 @@ impl RouterEngine {
                 }
                 let mut cols_by_table: std::collections::BTreeMap<String, Vec<String>> =
                     std::collections::BTreeMap::new();
-                if include_cols {
+                let huge_unfiltered_single =
+                    single_unfiltered && visible_tables.len() > 20;
+                let effective_col_cap = if visible_tables.len() > 20 { col_cap.min(12) } else { col_cap };
+                if include_cols && !huge_unfiltered_single {
                     if let Some(pruned) = pruned_opt {
                         for cid in &pruned.pruned_columns {
                             if let Ok((t, c)) = split_table_column(cid) {
@@ -1055,7 +1066,7 @@ impl RouterEngine {
                                 continue;
                             }
                             let entry = cols_by_table.entry(c.table.clone()).or_default();
-                            if entry.len() < col_cap {
+                            if entry.len() < effective_col_cap {
                                 entry.push(c.name.clone());
                             }
                         }
@@ -1107,15 +1118,47 @@ impl RouterEngine {
                 } else {
                     visible_measures.len()
                 };
+                let total_visible_tables = visible_tables.len();
+                let (out_tables, tables_pruned): (Vec<&str>, bool) =
+                    if pruned_opt.is_some() && total_visible_tables > 20 {
+                        let mut rel_t: std::collections::HashSet<String> = cols_by_table
+                            .keys()
+                            .map(|k| k.to_lowercase())
+                            .collect();
+                        for vm in &visible_measures {
+                            if let Some(t) = vm["table"].as_str() {
+                                rel_t.insert(t.to_lowercase());
+                            }
+                        }
+                        let narrowed: Vec<&str> = visible_tables
+                            .iter()
+                            .copied()
+                            .filter(|t| rel_t.contains(&t.to_lowercase()))
+                            .collect();
+                        if !narrowed.is_empty() && narrowed.len() < total_visible_tables {
+                            (narrowed, true)
+                        } else {
+                            (visible_tables, false)
+                        }
+                    } else {
+                        (visible_tables, false)
+                    };
                 let mut item = json!({
                     "model": m.model_name,
                     "workspace": m.workspace_name,
                     "refresh_gen": m.refresh_gen,
-                    "tables": visible_tables,
+                    "tables": out_tables,
                     "measure_count": measure_count,
                     "measures": visible_measures,
                     "relationship_count": m.relationships.len(),
                 });
+                if tables_pruned {
+                    item["table_count"] = json!(total_visible_tables);
+                    item["tables_pruned"] = json!(true);
+                }
+                if huge_unfiltered_single {
+                    item["columns_omitted"] = json!(true);
+                }
                 if measures_truncated {
                     item["measures_truncated"] = json!(true);
                 }
