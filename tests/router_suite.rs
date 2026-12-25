@@ -5175,4 +5175,88 @@ async fn regression_live_discover_and_explain_hardening() {
         chosen_dim.contains("Workspace Name") || chosen_dim.contains("Item Type Name") || chosen_dim.contains("SKU"),
         "multi-row conformed dimension should outrank single-row Region echo (got: {chosen_dim})"
     );
+
+    // 24. Bracketed ([Measure]) & table-qualified (Table[Measure]) measure refs work across query,
+    // sort_by, explain, model-less routing, and fuse cleanly in query_batch; duplicate measures &
+    // duplicate group_by columns deduplicate cleanly without sending invalid duplicate DAX to Fabric
+    let norm_q = star_eng
+        .query_batch(vec![SingleQuerySpec {
+            model: "MultiFact_SM".into(),
+            measures: vec![
+                "[Total Refreshes]".into(),
+                "Operations Measures[Total Refreshes]".into(),
+                "total refreshes".into(),
+            ],
+            group_by: vec!["Workspace Name".into(), "Workspace[Workspace Name]".into()],
+            sort_by: Some("[Total Refreshes]".into()),
+            max_rows: 10,
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    let nr = &norm_q;
+    assert_eq!(nr["ok"], true, "bracketed/qualified/duplicate measures & duplicate group_by succeed: {nr}");
+    let ndax = nr["dax"].as_str().unwrap_or("");
+    assert_eq!(
+        ndax.matches("[Total Refreshes]").count(),
+        3, // SUMMARIZECOLUMNS measure + TOPN sort + ORDER BY sort (NOT duplicated 3x in SUMMARIZECOLUMNS!)
+        "duplicate measures must deduplicate before DAX generation: {ndax}"
+    );
+    assert_eq!(
+        ndax.matches("'Workspace'[Workspace Name]").count(),
+        1,
+        "duplicate group_by columns must deduplicate before DAX generation: {ndax}"
+    );
+
+    // Model-less explain & query_batch fusion with bracketed measure name
+    let norm_exp = star_eng
+        .explain("", "[Total Refreshes]", vec![], vec![], None, 5)
+        .await
+        .unwrap();
+    assert_eq!(norm_exp["measure"], "Total Refreshes");
+    assert_eq!(norm_exp["model"], "MultiFact_SM");
+
+    let norm_fuse = star_eng
+        .query_batch(vec![
+            SingleQuerySpec {
+                model: "".into(),
+                measures: vec!["[Total Refreshes]".into()],
+                group_by: vec!["Workspace Name".into(), "Workspace[Workspace Name]".into()],
+                max_rows: 10,
+                ..Default::default()
+            },
+            SingleQuerySpec {
+                model: "MultiFact_SM".into(),
+                measures: vec!["Operations Measures[Total Refreshes]".into()],
+                group_by: vec!["'Workspace'[Workspace Name]".into()],
+                max_rows: 10,
+                ..Default::default()
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(norm_fuse["fused_calls_saved"], 1, "bracketed + qualified + duplicate-group slots fuse into 1 call: {norm_fuse}");
+    assert_eq!(norm_fuse["results"][0]["ok"], true);
+    assert_eq!(norm_fuse["results"][1]["ok"], true);
+
+    // 25. extract_pbi_error_message strips internal <oii>/<pii>/<ccon> diagnostic tags
+    let raw_pbi_err = r#"{"error":{"pbi.error":{"details":[{"detail":{"value":"The column '<oii>Category</oii>' was specified more than once in <ccon>SUMMARIZECOLUMNS</ccon> for <pii>user@contoso.com</pii>."}}]}}}"#;
+    let cleaned_err = open_fabric_ontology::fabric::extract_pbi_error_message(raw_pbi_err);
+    assert!(
+        !cleaned_err.contains("<oii>") && !cleaned_err.contains("<pii>") && !cleaned_err.contains("<ccon>"),
+        "extract_pbi_error_message must strip internal diagnostic tags (got: {cleaned_err})"
+    );
+    assert!(cleaned_err.contains("'Category'"));
+
+    // 26. Low-relevance stubs in wide multi-model discover(query) omit verbose table lists in favor of table_count
+    let stub_has_no_tables = wide_q["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m.get("columns_by_table").is_none() && m.get("measures").is_none())
+        .all(|m| m.get("tables").is_none() && m["table_count"].as_u64().unwrap_or(0) > 0);
+    assert!(
+        stub_has_no_tables,
+        "low-relevance stubs in discover(query) emit compact table_count instead of full table arrays"
+    );
 }

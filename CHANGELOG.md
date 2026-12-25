@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.4.14 (2026-12-25)
+
+- Normalized DAX-style bracketed (`[Sales Amount]`) and table-qualified (`Key Measures[Sales Amount]`, `'Key Measures'[Sales Amount]`) measure references across `query`, `query_batch`, `sort_by`, `explain`, and model-less auto-routing (`src/engine.rs`), preventing wasted AI retry turns and allowing mixed bracketed/qualified slots in `query_batch` to fuse into 1 Fabric HTTP call.
+- Deduplicated canonicalized `measures` and `group_by` lists case-insensitively before DAX generation and batch fusion (`src/engine.rs`), eliminating live Fabric HTTP 400 crashes when duplicate measures (or overlapping ontology synonyms) or duplicate shorthand/qualified columns (such as `["Category", "Product[Category]"]`) are passed in one call.
+- Stripped internal Power BI diagnostic XML tags (`<oii>`, `<pii>`, `<ccon>`) inside `extract_pbi_error_message` (`src/fabric.rs`) for cleaner, shorter DAX error output.
+- Replaced full `tables` arrays with compact `table_count` on low-relevance stub models in wide multi-model `discover(query)` (`src/engine.rs`), cutting 6-model workspace `discover(query)` payload size by `10.1%` without losing model visibility.
+
 ## v1.4.13 (2026-12-25)
 
 - Upgraded `explain` auto-dimension selection (`src/engine.rs`) for multi-fact star schemas: conformed dimension tables on the `"one"` (`to_table`) side of active relationships now rank strictly ahead of unrelated leaf fact and simulation tables (`in_degree == 0`), tie-breaking by incoming relationship fan-in and deduplicating repeated concepts across tables (such as multiple `Region` columns). On Microsoft's 111-table `Fabric Capacity Metrics` model, `explain` latency dropped `83.2%` (`18,197 ms` -> `3,060 ms`) while shifting from 3 duplicate `Region` columns to 4 distinct star-schema dimensions (`Billing type`, `Region`, `Billable type`, `Workspace name`).

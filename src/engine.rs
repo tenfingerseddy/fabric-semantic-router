@@ -380,17 +380,38 @@ impl RouterEngine {
             .map(|m| m.safety.clone())
     }
 
-    /// Resolve a requested measure name or unambiguous Virtual Ontology synonym to the exact measure name on `schema`.
+    /// Resolve a requested measure name (including DAX-style `[Measure]` or `Table[Measure]` /
+    /// `'Table'[Measure]`) or unambiguous Virtual Ontology synonym to the exact measure name on `schema`.
     async fn resolve_measure_name(&self, schema: &ModelSchema, requested: &str) -> Option<String> {
+        let trimmed = requested.trim();
         if let Some(m) = schema
             .measures
             .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(requested.trim()))
+            .find(|m| m.name.eq_ignore_ascii_case(trimmed))
         {
             return Some(m.name.clone());
         }
+        let (tbl_hint, bare) = normalize_measure_ref(trimmed);
+        if let Some(th) = tbl_hint.as_deref() {
+            if let Some(m) = schema
+                .measures
+                .iter()
+                .find(|m| m.table.eq_ignore_ascii_case(th) && m.name.eq_ignore_ascii_case(&bare))
+            {
+                return Some(m.name.clone());
+            }
+        }
+        if bare != trimmed {
+            if let Some(m) = schema
+                .measures
+                .iter()
+                .find(|m| m.name.eq_ignore_ascii_case(&bare))
+            {
+                return Some(m.name.clone());
+            }
+        }
         let ont = self.cached_ontology().await?;
-        let resolved = ontology::resolve_term(&ont, requested, Some("metric"));
+        let resolved = ontology::resolve_term(&ont, &bare, Some("metric"));
         if resolved["ambiguous"].as_bool().unwrap_or(true) {
             return None;
         }
@@ -548,8 +569,9 @@ impl RouterEngine {
         let hints: Vec<Option<MetricHint>> = measures
             .iter()
             .map(|req| {
+                let (_, bare) = normalize_measure_ref(req);
                 let o = ont.as_ref()?;
-                let r = ontology::resolve_term(o, req, Some("metric"));
+                let r = ontology::resolve_term(o, &bare, Some("metric"));
                 if r["ambiguous"].as_bool().unwrap_or(true) {
                     return None;
                 }
@@ -629,10 +651,19 @@ impl RouterEngine {
                         }
                     }
                 }
-                if best_for_req.is_none()
-                    && m.measures.iter().any(|mm| mm.name.eq_ignore_ascii_case(req.trim()))
-                {
-                    best_for_req = Some(3);
+                if best_for_req.is_none() {
+                    let (tbl_hint, bare) = normalize_measure_ref(req);
+                    let direct_hit = if let Some(th) = tbl_hint.as_deref() {
+                        m.measures
+                            .iter()
+                            .any(|mm| mm.table.eq_ignore_ascii_case(th) && mm.name.eq_ignore_ascii_case(&bare))
+                            || m.measures.iter().any(|mm| mm.name.eq_ignore_ascii_case(&bare))
+                    } else {
+                        m.measures.iter().any(|mm| mm.name.eq_ignore_ascii_case(&bare))
+                    };
+                    if direct_hit {
+                        best_for_req = Some(3);
+                    }
                 }
                 match best_for_req {
                     Some(t) => {
@@ -1038,7 +1069,7 @@ impl RouterEngine {
                     let mut stub = json!({
                         "model": m.model_name,
                         "workspace": m.workspace_name,
-                        "tables": visible_tables,
+                        "table_count": visible_tables.len(),
                         "measure_count": total_visible_measures,
                         "relationship_count": m.relationships.len(),
                         "spotlight_score": m_score,
@@ -1436,18 +1467,27 @@ impl RouterEngine {
                     .iter()
                     .find(|m| m.model_name.to_lowercase() == m_needle || m.model_id.to_lowercase() == m_needle);
                 if let Some(schema) = schema_opt {
+                    for m in &mut spec.measures {
+                        if let Some(exact) = self.resolve_measure_name(schema, m).await {
+                            *m = exact;
+                        }
+                    }
+                    dedup_ci(&mut spec.measures);
                     for g in &mut spec.group_by {
                         if let Ok((ct, cc)) = resolve_column_spec(schema, g) {
                             *g = format!("{ct}[{cc}]");
                         }
                     }
+                    dedup_ci(&mut spec.group_by);
                     for f in &mut spec.filters {
                         if let Ok((ct, cc)) = resolve_column_spec(schema, &f.column) {
                             f.column = format!("{ct}[{cc}]");
                         }
                     }
                     if let Some(sb) = spec.sort_by.as_mut() {
-                        if let Ok((ct, cc)) = resolve_column_spec(schema, sb) {
+                        if let Some(exact) = self.resolve_measure_name(schema, sb).await {
+                            *sb = exact;
+                        } else if let Ok((ct, cc)) = resolve_column_spec(schema, sb) {
                             *sb = format!("{ct}[{cc}]");
                         }
                     }
@@ -2006,6 +2046,9 @@ impl RouterEngine {
                     });
                 }
             }
+            // Deduplicate canonicalized measures (e.g. ["Sales", "sales"] or synonym + exact name)
+            // so SUMMARIZECOLUMNS never fails with HTTP 400 duplicate column name!
+            dedup_ci(&mut spec.measures);
 
             // Pre-flight validate & case-canonicalize group_by and filter columns (supports Table[Column]
             // as well as unambiguous bare column or 'Table Column' shorthand) so fuzzy dim_cache lookups
@@ -2023,6 +2066,7 @@ impl RouterEngine {
                     }
                 }
             }
+            dedup_ci(&mut spec.group_by);
             for f in &mut spec.filters {
                 match resolve_column_spec(&schema, &f.column) {
                     Ok((ct, cc)) => f.column = format!("{ct}[{cc}]"),
@@ -3679,6 +3723,32 @@ impl RouterEngine {
         res["elapsed_ms"] = json!(elapsed_ms(t0));
         Ok(res)
     }
+}
+
+/// Normalize DAX-style bracketed (`[Sales Amount]`) or table-qualified (`'Key Measures'[Sales Amount]`,
+/// `Key Measures[Sales Amount]`) measure references into `(optional_table_hint, bare_measure_name)`.
+fn normalize_measure_ref(raw: &str) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let name = inner.trim();
+        if !name.is_empty() && !name.contains('[') {
+            return (None, name.to_string());
+        }
+    }
+    if trimmed.contains('[') && trimmed.ends_with(']') {
+        if let Ok((tbl, col)) = split_table_column(trimmed) {
+            if !tbl.is_empty() && !col.is_empty() {
+                return (Some(tbl), col);
+            }
+        }
+    }
+    (None, trimmed.to_string())
+}
+
+/// Case-insensitive in-place deduplication preserving first occurrence order.
+fn dedup_ci(items: &mut Vec<String>) {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(items.len());
+    items.retain(|s| seen.insert(s.to_lowercase()));
 }
 
 /// Resolve `Table[Column]`, `'Table'[Column]`, `Table.Column`, `Table Column`, or an unambiguous

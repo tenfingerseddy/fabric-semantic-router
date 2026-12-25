@@ -491,18 +491,29 @@ pub fn next_continuation_url(v: &Value, base_url: &str) -> Option<String> {
     None
 }
 
+/// Strip Power BI internal diagnostic XML tags (`<oii>`, `<pii>`, `<ccon>`) from REST error text.
+fn strip_pbi_diag_tags(s: &str) -> String {
+    let mut out = s.to_string();
+    for tag in ["<oii>", "</oii>", "<pii>", "</pii>", "<ccon>", "</ccon>"] {
+        if out.contains(tag) {
+            out = out.replace(tag, "");
+        }
+    }
+    out
+}
+
 /// Extract a crisp human-readable error from Power BI's nested `pbi.error` JSON envelope.
 pub fn extract_pbi_error_message(raw: &str) -> String {
     let Ok(v) = serde_json::from_str::<Value>(raw) else {
-        return raw.trim().chars().take(400).collect();
+        return strip_pbi_diag_tags(raw.trim()).chars().take(400).collect();
     };
     let mut parts: Vec<String> = Vec::new();
     if let Some(details) = v.pointer("/error/pbi.error/details").and_then(|d| d.as_array()) {
         for item in details {
             if let Some(val) = item.pointer("/detail/value").and_then(|x| x.as_str()) {
-                let t = val.trim();
-                if !t.is_empty() && !parts.iter().any(|p| p == t) {
-                    parts.push(t.to_string());
+                let t = strip_pbi_diag_tags(val.trim());
+                if !t.is_empty() && !parts.iter().any(|p| p == &t) {
+                    parts.push(t);
                 }
             }
         }
@@ -516,9 +527,9 @@ pub fn extract_pbi_error_message(raw: &str) -> String {
         .or_else(|| v.pointer("/message"))
         .and_then(|x| x.as_str())
     {
-        return msg.trim().to_string();
+        return strip_pbi_diag_tags(msg.trim());
     }
-    raw.trim().chars().take(400).collect()
+    strip_pbi_diag_tags(raw.trim()).chars().take(400).collect()
 }
 
 fn bool_field(row: &Map<String, Value>, keys: &[&str]) -> bool {
