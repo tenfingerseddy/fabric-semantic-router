@@ -280,20 +280,73 @@ impl LocalCache {
     /// Sub-millisecond full-text search across all indexed workspaces/models for this user.
     /// Strips noisy English stopwords ("what", "is", "by") unless the query consists only of stopwords.
     pub fn search_fts(&self, user_hash: &str, query: &str, limit: usize) -> Result<Vec<FtsHit>> {
+        self.search_fts_scoped(user_hash, query, None, limit)
+    }
+
+    /// Scoped sub-millisecond full-text search optionally restricted to `model_ids` inside SQLite
+    /// (preventing cross-workspace `LIMIT` starvation) with exact/prefix `object_name` priority and
+    /// column-weighted BM25 (`object_name: 10.0`, `table_name: 3.0`, `model_name: 2.0`, `description: 1.0`).
+    pub fn search_fts_scoped(
+        &self,
+        user_hash: &str,
+        query: &str,
+        model_ids: Option<&[&str]>,
+        limit: usize,
+    ) -> Result<Vec<FtsHit>> {
         let terms = fts_query_terms(query);
         if terms.is_empty() {
             return Ok(Vec::new());
         }
+        if let Some(ids) = model_ids {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
         let fts_expr = terms.join(" OR ");
+        let raw_q = query.trim().to_string();
+        let prefix_like = format!("{raw_q}%");
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+
+        let mut sql = String::from(
             "SELECT model_name, workspace_name, object_kind, table_name, object_name, expression, description
              FROM catalog_fts
-             WHERE user_hash = ?1 AND catalog_fts MATCH ?2
-             ORDER BY rank
-             LIMIT ?3",
-        )?;
-        let rows = stmt.query_map(params![user_hash, fts_expr, limit as i64], |r| {
+             WHERE user_hash = ?1 AND catalog_fts MATCH ?2",
+        );
+        let mut bind_vals: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Text(user_hash.to_string()),
+            rusqlite::types::Value::Text(fts_expr),
+        ];
+        if let Some(ids) = model_ids {
+            sql.push_str(" AND model_id IN (");
+            for (idx, mid) in ids.iter().enumerate() {
+                if idx > 0 {
+                    sql.push(',');
+                }
+                bind_vals.push(rusqlite::types::Value::Text((*mid).to_string()));
+                sql.push_str(&format!("?{}", bind_vals.len()));
+            }
+            sql.push(')');
+        }
+        bind_vals.push(rusqlite::types::Value::Text(raw_q));
+        let p_exact = bind_vals.len();
+        bind_vals.push(rusqlite::types::Value::Text(prefix_like));
+        let p_prefix = bind_vals.len();
+        bind_vals.push(rusqlite::types::Value::Integer(limit as i64));
+        let p_limit = bind_vals.len();
+
+        sql.push_str(&format!(
+            " ORDER BY
+                CASE
+                  WHEN lower(object_name) = lower(?{p_exact}) THEN 0
+                  WHEN lower(object_name) LIKE lower(?{p_prefix}) THEN 1
+                  ELSE 2
+                END,
+                bm25(catalog_fts, 0.0, 0.0, 2.0, 0.5, 0.5, 3.0, 10.0, 0.5, 1.0)
+              LIMIT ?{p_limit}"
+        ));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_vals), |r| {
             Ok(FtsHit {
                 model_name: r.get(0)?,
                 workspace_name: r.get(1)?,

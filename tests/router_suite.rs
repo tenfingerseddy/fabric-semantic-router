@@ -5500,4 +5500,69 @@ async fn regression_live_discover_and_explain_hardening() {
         hits_rank[0]["name"], "Sales Amount",
         "exact name match 'Sales Amount' must rank #1 ahead of description mentions (got: {hits_rank:?})"
     );
+
+    // 31. catalog_fts discover(query) ranks exact object_name #1 ahead of description mentions & scopes in SQL (0 cross-workspace starvation)
+    let fts_cache = LocalCache::open_memory().unwrap();
+    let fts_user = "fts-rank-user";
+    let mut active_m = ont_models[0].clone();
+    active_m.workspace_id = "ws-target".into();
+    active_m.workspace_name = "Target WS".into();
+    active_m.model_id = "sm-target".into();
+    active_m.model_name = "Target_SM".into();
+    fts_cache.upsert_model(fts_user, &active_m).unwrap();
+    // Add 40 competing exact matches in ANOTHER workspace to prove SQL model_id scoping prevents LIMIT starvation!
+    for i in 0..40 {
+        let mut other_m = active_m.clone();
+        other_m.workspace_id = "ws-other".into();
+        other_m.workspace_name = "Other WS".into();
+        other_m.model_id = format!("sm-other-{i:02}");
+        other_m.model_name = format!("Other_SM_{i:02}");
+        fts_cache.upsert_model(fts_user, &other_m).unwrap();
+    }
+    let scoped_hits = fts_cache
+        .search_fts_scoped(fts_user, "Sales Amount", Some(&["sm-target"]), 8)
+        .unwrap();
+    assert!(!scoped_hits.is_empty(), "SQL model_id scoping must never be starved by 40 other-workspace models");
+    assert_eq!(
+        scoped_hits[0].object_name, "Sales Amount",
+        "exact object_name 'Sales Amount' must rank #1 ahead of description mentions (got: {scoped_hits:?})"
+    );
+    assert!(scoped_hits.iter().all(|h| h.model_name == "Target_SM"));
+
+    // 32. Silent max_rows truncation on grouped query sets truncated=true and warns that returned_rows_sum is partial
+    let cap_q = neg_eng
+        .query_batch(vec![SingleQuerySpec {
+            model: "Neg_SM".into(),
+            measures: vec!["Variance to Target".into()],
+            group_by: vec!["Customer[City]".into()],
+            max_rows: 2,
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(cap_q["ok"], true);
+    assert_eq!(cap_q["row_count"], 2);
+    assert_eq!(cap_q["truncated"], true, "grouped query hitting max_rows cap sets truncated=true");
+    assert!(
+        cap_q["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|w| w.as_str().unwrap_or("").contains("max_rows cap (2)")),
+        "silent max_rows truncation must warn about partial returned_rows_sum (got: {cap_q})"
+    );
+    // Explicit top=2 sets truncated=true without noisy max_rows warning
+    let top_q = neg_eng
+        .query_batch(vec![SingleQuerySpec {
+            model: "Neg_SM".into(),
+            measures: vec!["Variance to Target".into()],
+            group_by: vec!["Customer[City]".into()],
+            top: Some(2),
+            max_rows: 10,
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(top_q["truncated"], true);
+    assert!(top_q.get("warnings").is_none());
 }

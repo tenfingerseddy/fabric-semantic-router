@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.4.17 (2026-12-26)
+
+- Upgraded `discover(query)` SQLite `catalog_fts` ranking and scoping (`src/cache.rs`, `src/engine.rs`): added exact and prefix `object_name` priority plus column-weighted BM25 (`object_name: 10.0`, `table_name: 3.0`, `model_name: 2.0`, `description: 1.0`) and pushed `model_id IN (...)` filtering directly into SQLite (`search_fts_scoped`). Eliminates cross-workspace `LIMIT` starvation when many workspaces are cached and fixes live `discover("Sales Amount")` and `discover("Gross Margin %")` so the exact measure ranks `#1` instead of missing the top 8 or ranking `#6`.
+- Added explicit `"truncated": true` signaling on grouped `query` responses that hit `top` or `max_rows` (`src/engine.rs`), plus a clear warning when the silent default `max_rows` cap (500) is hit without `top` so AI agents never mistake a partial `returned_rows_sum` for the full grand total (zero extra bytes or HTTP calls on non-truncated queries).
+
 ## v1.4.16 (2026-12-26)
 
 - Fixed negative-total driver ranking in `explain` (`src/engine.rs`): when a measure total is negative (such as a revenue shortfall or negative budget variance), `explain` now queries `TOPN(..., ASC)` instead of `DESC` so the largest negative shortfall drivers surface first instead of positive offsets. On live `Contoso` `Variance to Target` (`-1.57M`), `explain` shifted from returning 5 positive surplus cities (`Tehran`, `New Delhi`, ...) to the true top 5 shortfall cities (`Warrnambool`, `Cloverdale`, `North Sydney`, `Caloundra`, `Melbourne`, explaining `94.4%` of the shortfall).

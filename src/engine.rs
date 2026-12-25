@@ -886,22 +886,14 @@ impl RouterEngine {
                 out
             }
         };
-        let allowed_models: std::collections::HashSet<(String, String)> = display_models
-            .iter()
-            .map(|m| (m.workspace_name.to_lowercase(), m.model_name.to_lowercase()))
-            .collect();
+        let allowed_model_ids: Vec<&str> = display_models.iter().map(|m| m.model_id.as_str()).collect();
         let mut hits: Vec<Value> = if let Some(q) = query_clean {
-            if allowed_models.is_empty() {
+            if allowed_model_ids.is_empty() {
                 Vec::new()
             } else {
                 self.cache
-                    .search_fts(&user_hash, q, 32)?
+                    .search_fts_scoped(&user_hash, q, Some(&allowed_model_ids), 8)?
                     .into_iter()
-                    .filter(|h| {
-                        allowed_models
-                            .contains(&(h.workspace_name.to_lowercase(), h.model_name.to_lowercase()))
-                    })
-                    .take(8)
                     .map(|h| {
                         let mut obj = json!({
                             "model_name": h.model_name,
@@ -2319,12 +2311,21 @@ impl RouterEngine {
             if sums.is_empty() { None } else { Some(sums) }
         };
 
+        let effective_cap = spec.top.unwrap_or(spec.max_rows).clamp(1, 10_000);
         // 1. Check user+model+refresh-scoped cache (< 1 ms hit!)
         if let Some(rows) =
             self.cache
                 .get_query_rows(&user_hash, &schema.model_id, &schema.refresh_gen, &dax_hash)
         {
             let row_sums = compute_row_sums(&rows);
+            let is_truncated = spec.dax.is_none()
+                && !spec.group_by.is_empty()
+                && rows.len() >= effective_cap;
+            if is_truncated && spec.top.is_none() {
+                warnings.push(format!(
+                    "Result hit max_rows cap ({effective_cap}); additional rows were omitted, so returned_rows_sum covers only the returned rows, not the full grand total. Pass top or filters to narrow, or omit group_by for the exact total."
+                ));
+            }
             let mut resp = json!({
                 "ok": true,
                 "model": schema.model_name,
@@ -2337,6 +2338,9 @@ impl RouterEngine {
                 "rows": rows,
                 "elapsed_ms": elapsed_ms(t0),
             });
+            if is_truncated {
+                resp["truncated"] = json!(true);
+            }
             if rows.is_empty()
                 && spec.dax.is_none()
                 && spec.cross_model_filter.is_none()
@@ -2480,6 +2484,14 @@ impl RouterEngine {
             );
         }
         let row_sums = compute_row_sums(&capped);
+        let is_truncated = spec.dax.is_none()
+            && !spec.group_by.is_empty()
+            && capped.len() >= effective_cap;
+        if is_truncated && spec.top.is_none() {
+            warnings.push(format!(
+                "Result hit max_rows cap ({effective_cap}); additional rows were omitted, so returned_rows_sum covers only the returned rows, not the full grand total. Pass top or filters to narrow, or omit group_by for the exact total."
+            ));
+        }
 
         let mut resp = json!({
             "ok": true,
@@ -2493,6 +2505,9 @@ impl RouterEngine {
             "rows": capped,
             "elapsed_ms": elapsed_ms(t0),
         });
+        if is_truncated {
+            resp["truncated"] = json!(true);
+        }
         if deduped {
             resp["deduped"] = json!(true);
         }
