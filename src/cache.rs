@@ -437,15 +437,23 @@ impl LocalCache {
         }
 
         let fts_expr = terms.join(" OR ");
+        let raw_q = query.trim();
+        let prefix_like = format!("{raw_q}%");
         if let Some(k) = kind_clean {
             let mut stmt = conn.prepare(
                 "SELECT kind, obj_id, name, state, model_ids, synonyms, description
                  FROM ontology_fts
                  WHERE scope_key = ?1 AND ontology_fts MATCH ?2 AND kind = ?3
-                 ORDER BY rank
-                 LIMIT ?4",
+                 ORDER BY
+                   CASE
+                     WHEN lower(name) = lower(?4) THEN 0
+                     WHEN lower(name) LIKE lower(?5) THEN 1
+                     ELSE 2
+                   END,
+                   bm25(ontology_fts, 0.0, 0.5, 0.0, 10.0, 0.0, 0.0, 5.0, 1.0)
+                 LIMIT ?6",
             )?;
-            for r in stmt.query_map(params![scope_key, fts_expr, k, cap], row_to_val)? {
+            for r in stmt.query_map(params![scope_key, fts_expr, k, raw_q, prefix_like, cap], row_to_val)? {
                 out.push(r?);
             }
         } else {
@@ -453,10 +461,16 @@ impl LocalCache {
                 "SELECT kind, obj_id, name, state, model_ids, synonyms, description
                  FROM ontology_fts
                  WHERE scope_key = ?1 AND ontology_fts MATCH ?2
-                 ORDER BY rank
-                 LIMIT ?3",
+                 ORDER BY
+                   CASE
+                     WHEN lower(name) = lower(?3) THEN 0
+                     WHEN lower(name) LIKE lower(?4) THEN 1
+                     ELSE 2
+                   END,
+                   bm25(ontology_fts, 0.0, 0.5, 0.0, 10.0, 0.0, 0.0, 5.0, 1.0)
+                 LIMIT ?5",
             )?;
-            for r in stmt.query_map(params![scope_key, fts_expr, cap], row_to_val)? {
+            for r in stmt.query_map(params![scope_key, fts_expr, raw_q, prefix_like, cap], row_to_val)? {
                 out.push(r?);
             }
         }

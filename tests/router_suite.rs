@@ -5353,4 +5353,151 @@ async fn regression_live_discover_and_explain_hardening() {
     assert_eq!(p_cat_s["cached"], true);
     assert_eq!(p_cat_s["min"], "Computers");
     assert_eq!(p_cat_s["max"], "Computers");
+
+    // 28. Negative-total explain uses TOPN(..., ASC) so largest negative shortfall drivers appear first
+    let neg_seen_asc = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let neg_flag = neg_seen_asc.clone();
+    let neg_dax_app = Router::new().route(
+        "/v1.0/myorg/groups/ws-neg/datasets/sm-neg/executeQueries",
+        post(move |Json(body): Json<Value>| {
+            let flag = neg_flag.clone();
+            async move {
+                let dax = body["queries"][0]["query"].as_str().unwrap_or("");
+                let rows = if dax.contains("[City]") {
+                    if dax.contains("ASC") {
+                        flag.store(true, Ordering::SeqCst);
+                        vec![
+                            json!({ "Customer[City]": "Warrnambool", "[Variance to Target]": -340.0 }),
+                            json!({ "Customer[City]": "Cloverdale", "[Variance to Target]": -320.0 }),
+                            json!({ "Customer[City]": "Tehran", "[Variance to Target]": 160.0 }),
+                        ]
+                    } else {
+                        vec![
+                            json!({ "Customer[City]": "Tehran", "[Variance to Target]": 160.0 }),
+                            json!({ "Customer[City]": "Cloverdale", "[Variance to Target]": -320.0 }),
+                            json!({ "Customer[City]": "Warrnambool", "[Variance to Target]": -340.0 }),
+                        ]
+                    }
+                } else {
+                    vec![json!({ "[Variance to Target]": -500.0 })]
+                };
+                Json(json!({ "results": [{ "tables": [{ "rows": rows }] }] }))
+            }
+        }),
+    );
+    let neg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let neg_base = format!("http://{}", neg_listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(neg_listener, neg_dax_app).await.unwrap(); });
+    let neg_schema = ModelSchema {
+        workspace_id: "ws-neg".into(),
+        workspace_name: "Neg WS".into(),
+        model_id: "sm-neg".into(),
+        model_name: "Neg_SM".into(),
+        refresh_gen: "g1".into(),
+        tables: vec![
+            TableMeta { name: "Customer".into(), description: "".into(), is_hidden: false },
+            TableMeta { name: "Sales".into(), description: "".into(), is_hidden: false },
+        ],
+        columns: vec![ColumnMeta {
+            table: "Customer".into(),
+            name: "City".into(),
+            data_type: "String".into(),
+            description: "".into(),
+            is_hidden: false,
+            is_key: false,
+        }],
+        measures: vec![MeasureMeta {
+            table: "Sales".into(),
+            name: "Variance to Target".into(),
+            expression: "SUM(Sales[Actual]) - SUM(Sales[Target])".into(),
+            format_string: "#,0".into(),
+            description: "Sales Amount minus Target.".into(),
+            display_folder: "".into(),
+            is_hidden: false,
+            additive: true,
+        }],
+        relationships: vec![RelationshipMeta {
+            from_table: "Sales".into(),
+            from_column: "CustomerKey".into(),
+            to_table: "Customer".into(),
+            to_column: "CustomerKey".into(),
+            is_active: true,
+            cross_filtering: "OneDirection".into(),
+        }],
+    };
+    let neg_cache = Arc::new(LocalCache::open_memory().unwrap());
+    let neg_auth = AuthProvider::with_static_token(FabricClient::build_http_client().unwrap(), "tok", "neg-user");
+    let neg_uh = neg_auth.user_hash().await.unwrap();
+    neg_cache.upsert_model(&neg_uh, &neg_schema).unwrap();
+    let neg_eng = RouterEngine::new(
+        FabricClient::with_bases(
+            FabricClient::build_http_client().unwrap(),
+            neg_auth,
+            &format!("{neg_base}/v1"),
+            &format!("{neg_base}/v1.0/myorg"),
+        ),
+        neg_cache,
+        Some("Neg WS".into()),
+    );
+    let neg_exp = neg_eng
+        .explain("Neg_SM", "Variance to Target", vec![], vec![], Some("Customer[City]"), 2)
+        .await
+        .unwrap();
+    assert!(neg_seen_asc.load(Ordering::SeqCst), "negative-total explain must sort TOPN ASC to surface largest negative drivers");
+    assert_eq!(neg_exp["contributors"]["rows"][0]["member"], "Warrnambool");
+    assert_eq!(neg_exp["contributors"]["rows"][0]["share_pct"], 68.0);
+
+    // 29. Large TREATAS filter list compacts statement & returned dax preview without altering executed DAX
+    let many_cities: Vec<String> = (1..=100).map(|i| format!("City-{i:03}")).collect();
+    let big_q = neg_eng
+        .query_batch(vec![SingleQuerySpec {
+            model: "Neg_SM".into(),
+            measures: vec!["Variance to Target".into()],
+            filters: vec![FilterSpec {
+                column: "Customer[City]".into(),
+                op: "is".into(),
+                values: many_cities,
+            }],
+            max_rows: 10,
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(big_q["ok"], true);
+    let big_stmt = big_q["statement"].as_str().unwrap_or("");
+    let big_dax = big_q["dax"].as_str().unwrap_or("");
+    assert!(big_stmt.contains("+95 more"), "statement compacts >6 filter values: {big_stmt}");
+    assert!(big_dax.contains("+95 more"), "returned dax preview compacts huge TREATAS list: {big_dax}");
+    assert!(big_dax.len() < 300 && big_stmt.len() < 300);
+
+    // 30. ontology_search weights exact name matches (#1) ahead of metrics that merely mention the term in description
+    let ont_cache = LocalCache::open_memory().unwrap();
+    let mut ont_models = vec![neg_schema.clone()];
+    ont_models[0].measures.push(MeasureMeta {
+        table: "Sales".into(),
+        name: "Sales Amount".into(),
+        expression: "SUM(Sales[Amount])".into(),
+        format_string: "#,0".into(),
+        description: "Net revenue = quantity x net price, summed over all sales lines across the enterprise catalog.".into(),
+        display_folder: "".into(),
+        is_hidden: false,
+        additive: true,
+    });
+    ont_models[0].measures.push(MeasureMeta {
+        table: "Sales".into(),
+        name: "Gross Profit".into(),
+        expression: "".into(),
+        format_string: "#,0".into(),
+        description: "Sales Amount less Total Cost.".into(),
+        display_folder: "".into(),
+        is_hidden: false,
+        additive: true,
+    });
+    let (drafted_ont, _) = open_fabric_ontology::ontology::draft_from_models(&ont_models, None);
+    ont_cache.index_ontology(&drafted_ont).unwrap();
+    let hits_rank = ont_cache.search_ontology_fts("sales amount", Some("metric"), 5).unwrap();
+    assert_eq!(
+        hits_rank[0]["name"], "Sales Amount",
+        "exact name match 'Sales Amount' must rank #1 ahead of description mentions (got: {hits_rank:?})"
+    );
 }

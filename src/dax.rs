@@ -689,6 +689,15 @@ pub fn build_structured_dax(
             .map(|f| {
                 if f.values.is_empty() {
                     format!("{} {}", f.column, f.op)
+                } else if f.values.len() > 6 {
+                    let preview = f.values[..5].join(", ");
+                    format!(
+                        "{} {} [{}, ... (+{} more)]",
+                        f.column,
+                        f.op,
+                        preview,
+                        f.values.len() - 5
+                    )
                 } else {
                     format!("{} {} [{}]", f.column, f.op, f.values.join(", "))
                 }

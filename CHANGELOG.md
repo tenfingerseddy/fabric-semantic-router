@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.4.16 (2026-12-26)
+
+- Fixed negative-total driver ranking in `explain` (`src/engine.rs`): when a measure total is negative (such as a revenue shortfall or negative budget variance), `explain` now queries `TOPN(..., ASC)` instead of `DESC` so the largest negative shortfall drivers surface first instead of positive offsets. On live `Contoso` `Variance to Target` (`-1.57M`), `explain` shifted from returning 5 positive surplus cities (`Tehran`, `New Delhi`, ...) to the true top 5 shortfall cities (`Warrnambool`, `Cloverdale`, `North Sydney`, `Caloundra`, `Melbourne`, explaining `94.4%` of the shortfall).
+- Compacted huge `TREATAS({...})` filter lists in `query` response previews (`statement` in `src/dax.rs` and returned `"dax"` via `compact_dax_preview` in `src/engine.rs`) without changing executed DAX or cache hashes, cutting live `cross_model_filter` response payloads by `98.3%` (`44,316 bytes` -> `760 bytes` when bridging 1,096 keys).
+- Upgraded `ontology_search` FTS5 ranking (`src/cache.rs`) with exact/prefix `name` priority and BM25 column weighting (`name: 10.0`, `synonyms: 5.0`, `description: 1.0`) so searching `"sales amount"` ranks the exact `"Sales Amount"` metric `#1` ahead of other metrics that only mention it in their formula descriptions.
+
 ## v1.4.15 (2026-12-25)
 
 - Fixed `peek` DAX ordering and `min`/`max` range accuracy (`src/engine.rs`): added `ORDER BY ... ASC` to both `SUMMARIZE` and `CONTAINSSTRING` `peek` queries, sorted returned values deterministically in Rust (`sort_peek_values`), and updated `min`/`max` when filtering non-truncated cached profiles locally, eliminating inverted `min > max` ranges caused by VertiPaq dictionary ordering.

@@ -2331,7 +2331,7 @@ impl RouterEngine {
                 "workspace": schema.workspace_name,
                 "refresh_gen": schema.refresh_gen,
                 "statement": statement,
-                "dax": norm_dax,
+                "dax": compact_dax_preview(&norm_dax),
                 "cached": true,
                 "row_count": rows.len(),
                 "rows": rows,
@@ -2390,7 +2390,7 @@ impl RouterEngine {
                 return json!({
                     "ok": false,
                     "model": schema.model_name,
-                    "dax": norm_dax,
+                    "dax": compact_dax_preview(&norm_dax),
                     "error": e.to_string(),
                     "warnings": warnings,
                     "elapsed_ms": elapsed_ms(t0),
@@ -2487,7 +2487,7 @@ impl RouterEngine {
             "workspace": schema.workspace_name,
             "refresh_gen": schema.refresh_gen,
             "statement": final_statement,
-            "dax": final_norm_dax,
+            "dax": compact_dax_preview(&final_norm_dax),
             "cached": false,
             "row_count": capped.len(),
             "rows": capped,
@@ -3275,7 +3275,7 @@ impl RouterEngine {
                     filters: filters.clone(),
                     top: Some(var_cap),
                     sort_by: Some(measure.name.clone()),
-                    descending: true,
+                    descending: total_num >= 0.0,
                     max_rows: var_cap,
                     ..Default::default()
                 };
@@ -3286,7 +3286,7 @@ impl RouterEngine {
                     filters: compare_filters.clone(),
                     top: Some(var_cap),
                     sort_by: Some(measure.name.clone()),
-                    descending: true,
+                    descending: prev_num >= 0.0,
                     max_rows: var_cap,
                     ..Default::default()
                 };
@@ -3458,7 +3458,7 @@ impl RouterEngine {
                 cross_model_filter: None,
                 top: Some(fetch_k),
                 sort_by: Some(measure.name.clone()),
-                descending: true,
+                descending: total_num >= 0.0,
                 max_rows: fetch_k,
                 dax: None,
             };
@@ -4086,6 +4086,70 @@ fn find_dax_col(row: &Map<String, Value>, name: &str) -> Option<Value> {
         }
     }
     None
+}
+
+/// Compact huge `TREATAS({...})` literal lists in returned JSON `"dax"` previews (never altering
+/// the executed DAX or cache hash!) so cross-model filters with hundreds of bridged keys do not
+/// blow 40KB+ into an AI agent's context window.
+fn compact_dax_preview(dax: &str) -> String {
+    if dax.len() <= 800 || !dax.contains("TREATAS({") {
+        return dax.to_string();
+    }
+    let mut out = String::with_capacity(dax.len().min(1024));
+    let mut rest = dax;
+    while let Some(pos) = rest.find("TREATAS({") {
+        let head_end = pos + "TREATAS({".len();
+        out.push_str(&rest[..head_end]);
+        let after = &rest[head_end..];
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut close_idx: Option<usize> = None;
+        let mut item_ends: Vec<usize> = Vec::new();
+        let bytes = after.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_str {
+                if b == b'"' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    in_str = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_str = true,
+                    b'(' => depth += 1,
+                    b')' => depth = depth.saturating_sub(1),
+                    b',' if depth == 0 => item_ends.push(i),
+                    b'}' if depth == 0 => {
+                        close_idx = Some(i);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        if let Some(cidx) = close_idx {
+            let total_items = item_ends.len() + 1;
+            if total_items > 6 {
+                let cut = item_ends[4];
+                out.push_str(&after[..cut]);
+                out.push_str(&format!(", /* ... +{} more */ }}", total_items - 5));
+            } else {
+                out.push_str(&after[..=cidx]);
+            }
+            rest = &after[cidx + 1..];
+        } else {
+            out.push_str(after);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn elapsed_ms(t0: Instant) -> f64 {
