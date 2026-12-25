@@ -5259,4 +5259,98 @@ async fn regression_live_discover_and_explain_hardening() {
         stub_has_no_tables,
         "low-relevance stubs in discover(query) emit compact table_count instead of full table arrays"
     );
+
+    // 27. peek emits ORDER BY ASC, sorts unsorted values so min <= max, updates min/max on local cached search,
+    // and fetches exact full-column min/max/total_distinct_count via ROW(...) when truncated
+    let peek_seen_order_by = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let peek_order_flag = peek_seen_order_by.clone();
+    let peek_dax_app = Router::new().route(
+        "/v1.0/myorg/groups/ws-peek/datasets/sm-peek/executeQueries",
+        post(move |Json(body): Json<Value>| {
+            let flag = peek_order_flag.clone();
+            async move {
+                let dax = body["queries"][0]["query"].as_str().unwrap_or("");
+                if dax.contains("ORDER BY") {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                let rows = if dax.contains("EVALUATE ROW(\"min\"") {
+                    vec![json!({
+                        "[min]": "2005-01-01T00:00:00",
+                        "[max]": "2011-12-31T00:00:00",
+                        "[distinct_count]": 2556
+                    })]
+                } else if dax.contains("[Date]") {
+                    // Simulate scrambled VertiPaq dictionary order on a 3-row truncated sample
+                    vec![
+                        json!({ "Date[Date]": "2005-01-03T00:00:00" }),
+                        json!({ "Date[Date]": "2005-01-01T00:00:00" }),
+                        json!({ "Date[Date]": "2005-01-02T00:00:00" }),
+                    ]
+                } else {
+                    // Unsorted non-truncated Category sample
+                    vec![
+                        json!({ "Product[Category]": "TV and Video" }),
+                        json!({ "Product[Category]": "Audio" }),
+                        json!({ "Product[Category]": "Computers" }),
+                    ]
+                };
+                Json(json!({ "results": [{ "tables": [{ "rows": rows }] }] }))
+            }
+        }),
+    );
+    let peek_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peek_base = format!("http://{}", peek_listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(peek_listener, peek_dax_app).await.unwrap(); });
+
+    let peek_schema = ModelSchema {
+        workspace_id: "ws-peek".into(),
+        workspace_name: "Peek WS".into(),
+        model_id: "sm-peek".into(),
+        model_name: "Peek_SM".into(),
+        refresh_gen: "g1".into(),
+        tables: vec![
+            TableMeta { name: "Date".into(), description: "".into(), is_hidden: false },
+            TableMeta { name: "Product".into(), description: "".into(), is_hidden: false },
+        ],
+        columns: vec![
+            ColumnMeta { table: "Date".into(), name: "Date".into(), data_type: "DateTime".into(), description: "".into(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "Product".into(), name: "Category".into(), data_type: "String".into(), description: "".into(), is_hidden: false, is_key: false },
+        ],
+        measures: vec![],
+        relationships: vec![],
+    };
+    let peek_cache = Arc::new(LocalCache::open_memory().unwrap());
+    let peek_auth = AuthProvider::with_static_token(FabricClient::build_http_client().unwrap(), "tok", "peek-user");
+    let peek_uh = peek_auth.user_hash().await.unwrap();
+    peek_cache.upsert_model(&peek_uh, &peek_schema).unwrap();
+    let peek_eng = RouterEngine::new(
+        FabricClient::with_bases(
+            FabricClient::build_http_client().unwrap(),
+            peek_auth,
+            &format!("{peek_base}/v1"),
+            &format!("{peek_base}/v1.0/myorg"),
+        ),
+        peek_cache,
+        Some("Peek WS".into()),
+    );
+
+    // Truncated Date[Date]: values sorted ascending AND exact full-column min/max/total_distinct_count fetched!
+    let p_date = peek_eng.peek("Peek_SM", "Date", "Date", None, 3).await.unwrap();
+    assert!(peek_seen_order_by.load(Ordering::SeqCst), "peek DAX must include ORDER BY ... ASC");
+    assert_eq!(p_date["truncated"], true);
+    assert_eq!(p_date["values"], json!(["2005-01-01T00:00:00", "2005-01-02T00:00:00", "2005-01-03T00:00:00"]));
+    assert_eq!(p_date["min"], "2005-01-01T00:00:00");
+    assert_eq!(p_date["max"], "2011-12-31T00:00:00");
+    assert_eq!(p_date["total_distinct_count"], 2556);
+
+    // Non-truncated Product[Category]: values sorted ascending, min="Audio", max="TV and Video", and local search updates min/max
+    let p_cat = peek_eng.peek("Peek_SM", "Product", "Category", None, 10).await.unwrap();
+    assert_eq!(p_cat["truncated"], false);
+    assert_eq!(p_cat["values"], json!(["Audio", "Computers", "TV and Video"]));
+    assert_eq!(p_cat["min"], "Audio");
+    assert_eq!(p_cat["max"], "TV and Video");
+    let p_cat_s = peek_eng.peek("Peek_SM", "Product", "Category", Some("Comp"), 10).await.unwrap();
+    assert_eq!(p_cat_s["cached"], true);
+    assert_eq!(p_cat_s["min"], "Computers");
+    assert_eq!(p_cat_s["max"], "Computers");
 }

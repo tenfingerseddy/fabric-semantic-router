@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.4.15 (2026-12-25)
+
+- Fixed `peek` DAX ordering and `min`/`max` range accuracy (`src/engine.rs`): added `ORDER BY ... ASC` to both `SUMMARIZE` and `CONTAINSSTRING` `peek` queries, sorted returned values deterministically in Rust (`sort_peek_values`), and updated `min`/`max` when filtering non-truncated cached profiles locally, eliminating inverted `min > max` ranges caused by VertiPaq dictionary ordering.
+- Added exact full-column `min`, `max`, and `total_distinct_count` bounds (`EVALUATE ROW("min", MIN(...), "max", MAX(...), "distinct_count", DISTINCTCOUNT(...))`, cached in `dim_cache`) whenever a non-search `peek` is truncated on high-cardinality columns (such as `Date[Date]` or `Customer[City]`), while keeping internal filter auto-healing zero-overhead (`include_full_bounds = false`). On live `Contoso` `Date[Date]`, `peek` shifted from inverted/truncated `min: 2005-01-10, max: 2005-01-03` to exact `min: 2005-01-01, max: 2011-12-31, total_distinct_count: 2556`.
+
 ## v1.4.14 (2026-12-25)
 
 - Normalized DAX-style bracketed (`[Sales Amount]`) and table-qualified (`Key Measures[Sales Amount]`, `'Key Measures'[Sales Amount]`) measure references across `query`, `query_batch`, `sort_by`, `explain`, and model-less auto-routing (`src/engine.rs`), preventing wasted AI retry turns and allowing mixed bracketed/qualified slots in `query_batch` to fuse into 1 Fabric HTTP call.

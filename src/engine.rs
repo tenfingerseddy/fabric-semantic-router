@@ -1261,8 +1261,8 @@ impl RouterEngine {
         Ok(out)
     }
 
-    /// Tool 2: `peek` — inspect real live column values, min/max, distinct count (user/refresh cached),
-    /// with pre-flight schema validation and server-side CONTAINSSTRING pushdown on high-cardinality columns.
+    /// Tool 2: `peek` — inspect real live column values, exact min/max range, and distinct count
+    /// (user/refresh cached), with pre-flight schema validation and server-side CONTAINSSTRING pushdown.
     pub async fn peek(
         &self,
         model_name: &str,
@@ -1270,6 +1270,19 @@ impl RouterEngine {
         column: &str,
         search: Option<&str>,
         limit: usize,
+    ) -> Result<Value> {
+        self.peek_inner(model_name, table, column, search, limit, true)
+            .await
+    }
+
+    async fn peek_inner(
+        &self,
+        model_name: &str,
+        table: &str,
+        column: &str,
+        search: Option<&str>,
+        limit: usize,
+        include_full_bounds: bool,
     ) -> Result<Value> {
         let t0 = Instant::now();
         let user_hash = self.fabric.auth().user_hash().await?;
@@ -1286,6 +1299,15 @@ impl RouterEngine {
         } else {
             resolve_schema_column(&schema, table, column)?
         };
+        let is_bool_col = schema
+            .columns
+            .iter()
+            .find(|c| c.table.eq_ignore_ascii_case(&canon_table) && c.name.eq_ignore_ascii_case(&canon_col))
+            .map(|c| {
+                let dl = c.data_type.to_lowercase();
+                matches!(dl.as_str(), "boolean" | "bool" | "true/false")
+            })
+            .unwrap_or(false);
 
         let needle_opt = search.map(str::trim).filter(|s| !s.is_empty());
 
@@ -1299,17 +1321,24 @@ impl RouterEngine {
         ) {
             let is_truncated = cached["truncated"].as_bool().unwrap_or(false);
             let cached_len = cached["values"].as_array().map(|a| a.len()).unwrap_or(0);
+            let needs_bounds_upgrade = include_full_bounds
+                && is_truncated
+                && !is_bool_col
+                && cached.get("total_distinct_count").is_none();
             if let Some(needle) = needle_opt {
                 if !is_truncated {
                     let nl = needle.to_lowercase();
                     if let Some(vals) = cached["values"].as_array() {
-                        let filtered: Vec<Value> = vals
+                        let mut filtered: Vec<Value> = vals
                             .iter()
                             .filter(|v| v.to_string().to_lowercase().contains(&nl))
-                            .take(cap)
                             .cloned()
                             .collect();
+                        sort_peek_values(&mut filtered);
+                        filtered.truncate(cap);
                         cached["distinct_sample_count"] = json!(filtered.len());
+                        cached["min"] = filtered.first().cloned().unwrap_or(Value::Null);
+                        cached["max"] = filtered.last().cloned().unwrap_or(Value::Null);
                         cached["values"] = Value::Array(filtered);
                     }
                     cached["cached"] = json!(true);
@@ -1318,13 +1347,19 @@ impl RouterEngine {
                     return Ok(cached);
                 }
                 // High-cardinality (truncated) column with a search term -> fall through to server-side CONTAINSSTRING pushdown!
-            } else if !is_truncated || cached_len >= cap {
-                if cached_len > cap {
-                    if let Some(vals) = cached["values"].as_array() {
-                        let sliced: Vec<Value> = vals.iter().take(cap).cloned().collect();
-                        cached["distinct_sample_count"] = json!(sliced.len());
-                        cached["values"] = Value::Array(sliced);
+            } else if (!is_truncated || cached_len >= cap) && !needs_bounds_upgrade {
+                if let Some(vals) = cached["values"].as_array().cloned() {
+                    let mut sorted = vals;
+                    sort_peek_values(&mut sorted);
+                    if !is_truncated {
+                        cached["min"] = sorted.first().cloned().unwrap_or(Value::Null);
+                        cached["max"] = sorted.last().cloned().unwrap_or(Value::Null);
                     }
+                    if sorted.len() > cap {
+                        sorted.truncate(cap);
+                        cached["distinct_sample_count"] = json!(sorted.len());
+                    }
+                    cached["values"] = Value::Array(sorted);
                 }
                 cached["cached"] = json!(true);
                 cached["pushed_search"] = json!(false);
@@ -1337,7 +1372,7 @@ impl RouterEngine {
         let (dax, pushed_search) = if let Some(needle) = needle_opt {
             (
                 format!(
-                    "EVALUATE TOPN({cap}, FILTER(VALUES({qt}[{canon_col}]), CONTAINSSTRING({qt}[{canon_col}], {})), {qt}[{canon_col}], ASC)",
+                    "EVALUATE TOPN({cap}, FILTER(VALUES({qt}[{canon_col}]), CONTAINSSTRING({qt}[{canon_col}], {})), {qt}[{canon_col}], ASC) ORDER BY {qt}[{canon_col}] ASC",
                     quote_dax_str(needle)
                 ),
                 true,
@@ -1345,7 +1380,7 @@ impl RouterEngine {
         } else {
             (
                 format!(
-                    "EVALUATE TOPN({cap}, SUMMARIZE({qt}, {qt}[{canon_col}]), {qt}[{canon_col}], ASC)"
+                    "EVALUATE TOPN({cap}, SUMMARIZE({qt}, {qt}[{canon_col}]), {qt}[{canon_col}], ASC) ORDER BY {qt}[{canon_col}] ASC"
                 ),
                 false,
             )
@@ -1382,9 +1417,58 @@ impl RouterEngine {
                 values.push(v);
             }
         }
+        sort_peek_values(&mut values);
         let truncated = rows.len() >= cap;
 
-        let profile = json!({
+        let mut col_min = values.first().cloned().unwrap_or(Value::Null);
+        let mut col_max = values.last().cloned().unwrap_or(Value::Null);
+        let mut total_distinct_count: Option<u64> = None;
+
+        // When a non-search peek is truncated (e.g. Date[Date] or high-cardinality City),
+        // fetch exact full-column min, max, and distinct_count once (cached in dim_cache)
+        // so date/numeric ranges are never truncated to the TOPN sample window.
+        if include_full_bounds && truncated && !pushed_search && !is_bool_col {
+            let bounds_dax = format!(
+                "EVALUATE ROW(\"min\", MIN({qt}[{canon_col}]), \"max\", MAX({qt}[{canon_col}]), \"distinct_count\", DISTINCTCOUNT({qt}[{canon_col}]))"
+            );
+            let b_hash = sha256_hex(&bounds_dax);
+            let b_rows = if let Some(cr) = self.cache.get_query_rows(
+                &user_hash,
+                &schema.model_id,
+                &schema.refresh_gen,
+                &b_hash,
+            ) {
+                Some(cr)
+            } else if let Ok(fetched) = self
+                .fabric
+                .execute_dax(&schema.workspace_id, &schema.model_id, &bounds_dax)
+                .await
+            {
+                let _ = self.cache.put_query_rows(
+                    &user_hash,
+                    &schema.model_id,
+                    &schema.refresh_gen,
+                    &b_hash,
+                    &fetched,
+                );
+                Some(fetched)
+            } else {
+                None
+            };
+            if let Some(row) = b_rows.and_then(|mut rs| rs.drain(..).next()) {
+                if let Some(v) = find_dax_col(&row, "min").filter(|v| !v.is_null()) {
+                    col_min = v;
+                }
+                if let Some(v) = find_dax_col(&row, "max").filter(|v| !v.is_null()) {
+                    col_max = v;
+                }
+                if let Some(dc) = find_dax_col(&row, "distinct_count").and_then(|v| v.as_u64()) {
+                    total_distinct_count = Some(dc);
+                }
+            }
+        }
+
+        let mut profile = json!({
             "model": schema.model_name,
             "table": canon_table,
             "column": canon_col,
@@ -1392,12 +1476,15 @@ impl RouterEngine {
             "truncated": truncated,
             "pushed_search": pushed_search,
             "has_nulls": null_count > 0,
-            "min": values.first().cloned().unwrap_or(Value::Null),
-            "max": values.last().cloned().unwrap_or(Value::Null),
+            "min": col_min,
+            "max": col_max,
             "values": values,
             "cached": from_qcache,
             "elapsed_ms": elapsed_ms(t0),
         });
+        if let Some(dc) = total_distinct_count {
+            profile["total_distinct_count"] = json!(dc);
+        }
 
         // Only store full (non-search) profiles in dim_cache so filtered subsets never pollute full column profiles
         if !pushed_search {
@@ -2505,7 +2592,7 @@ impl RouterEngine {
             {
                 cached
             } else {
-                match self.peek(&schema.model_name, &ft, &fc, None, 50).await {
+                match self.peek_inner(&schema.model_name, &ft, &fc, None, 50, false).await {
                     Ok(p) => p,
                     Err(_) => continue,
                 }
@@ -2536,7 +2623,7 @@ impl RouterEngine {
                     unmatched.push(v.clone());
                 } else {
                     // High-cardinality column: run bounded server-side CONTAINSSTRING peek
-                    if let Ok(sp) = self.peek(&schema.model_name, &ft, &fc, Some(v), 15).await {
+                    if let Ok(sp) = self.peek_inner(&schema.model_name, &ft, &fc, Some(v), 15, false).await {
                         let svals: Vec<String> = sp["values"]
                             .as_array()
                             .map(|arr| {
@@ -2826,7 +2913,7 @@ impl RouterEngine {
                     let mname = schema.model_name.clone();
                     async move {
                         let vals = if let Ok((t, c)) = split_table_column(&col) {
-                            self.peek(&mname, &t, &c, None, 12)
+                            self.peek_inner(&mname, &t, &c, None, 12, false)
                                 .await
                                 .ok()
                                 .and_then(|p| p.get("values").cloned())
@@ -3975,6 +4062,30 @@ fn dim_concept(col_name: &str) -> String {
         return head.join(" ");
     }
     head.join(" ")
+}
+
+/// Deterministic ascending sort for `peek` values (numeric order for numbers, lexicographical otherwise)
+/// so `values`, `min`, and `max` are always ordered cleanly even when VertiPaq returns dictionary order.
+fn sort_peek_values(values: &mut [Value]) {
+    values.sort_by(|a, b| match (a.as_f64(), b.as_f64()) {
+        (Some(na), Some(nb)) => na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal),
+        _ => {
+            let sa = a.as_str().map(str::to_string).unwrap_or_else(|| a.to_string());
+            let sb = b.as_str().map(str::to_string).unwrap_or_else(|| b.to_string());
+            sa.cmp(&sb)
+        }
+    });
+}
+
+/// Look up a column value in a DAX `ROW(...)` result accepting either bare (`"min"`) or bracketed (`"[min]"`) keys.
+fn find_dax_col(row: &Map<String, Value>, name: &str) -> Option<Value> {
+    let bracketed = format!("[{name}]");
+    for (k, v) in row {
+        if k.eq_ignore_ascii_case(name) || k.eq_ignore_ascii_case(&bracketed) {
+            return Some(v.clone());
+        }
+    }
+    None
 }
 
 fn elapsed_ms(t0: Instant) -> f64 {
