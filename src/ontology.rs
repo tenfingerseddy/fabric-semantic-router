@@ -693,7 +693,9 @@ pub fn draft_from_models(
             continue;
         }
 
-        let all_additive = entries.iter().all(|(_, mea)| mea.additive);
+        let all_additive = entries
+            .iter()
+            .all(|(_, mea)| crate::dax::is_measure_additive(mea));
         let first_desc = entries
             .iter()
             .find_map(|(_, mea)| (!mea.description.trim().is_empty()).then(|| mea.description.clone()))

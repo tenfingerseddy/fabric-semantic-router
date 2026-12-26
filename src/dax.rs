@@ -233,18 +233,19 @@ pub fn validate_readonly_dax(dax: &str, schema: &ModelSchema) -> Result<()> {
     // Block illegal SUM([NonAdditiveMeasure]) (with optional spaces) and SUMX(..., [NonAdditiveMeasure])
     let compact: String = up.chars().filter(|c| !c.is_whitespace()).collect();
     for m in &schema.measures {
-        if !m.additive {
+        if !is_measure_additive(m) {
             let m_up = m.name.to_uppercase();
             let m_compact: String = m_up.chars().filter(|c| !c.is_whitespace()).collect();
             let t_compact: String = m.table.to_uppercase().chars().filter(|c| !c.is_whitespace()).collect();
             let sum_direct = compact.contains(&format!("SUM([{m_compact}])"))
-                || compact.contains(&format!("SUM('{t_compact}'[{m_compact}])"));
+                || compact.contains(&format!("SUM('{t_compact}'[{m_compact}])"))
+                || compact.contains(&format!("SUM({t_compact}[{m_compact}])"));
             let sumx_wrap = compact.contains("SUMX(")
                 && (compact.contains(&format!("[{m_compact}])"))
                     || compact.contains(&format!(",[{m_compact}]")));
             if sum_direct || sumx_wrap {
                 let source = if m.expression.trim().is_empty() {
-                    "auto-detected from measure name".to_string()
+                    "auto-detected from measure name/description".to_string()
                 } else {
                     format!("auto-detected from live DAX: {}", m.expression)
                 };

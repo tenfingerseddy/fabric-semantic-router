@@ -5672,4 +5672,59 @@ async fn regression_live_discover_and_explain_hardening() {
         ambig_spot.contains("Model is required"),
         "resolve_model('') on multi-model workspace must refuse silent alphabetical routing (got: {ambig_spot})"
     );
+
+    // 37. validate_readonly_dax & draft_from_models enforce is_measure_additive on cached hidden-DAX
+    // percentile and distinct-count measures (blocking SUM/SUMX and marking drafted safety non_additive)
+    let mut safety_schema = neg_schema.clone();
+    safety_schema.measures.push(MeasureMeta {
+        table: "Key Measures".into(),
+        name: "# Customers".into(),
+        expression: "".into(),
+        format_string: "#,0".into(),
+        description: "Distinct customers with sales in context.".into(),
+        display_folder: "".into(),
+        is_hidden: false,
+        additive: true, // simulates older cached schema_json before v1.4.13
+    });
+    safety_schema.measures.push(MeasureMeta {
+        table: "Operations Measures".into(),
+        name: "Refresh Duration P50 Seconds".into(),
+        expression: "".into(),
+        format_string: "#,0".into(),
+        description: "The median duration of succeeded and failed refresh requests.".into(),
+        display_folder: "".into(),
+        is_hidden: false,
+        additive: true,
+    });
+    assert!(
+        validate_readonly_dax(
+            "EVALUATE ROW(\"Bad\", SUMX(VALUES('Customer'[City]), [# Customers]))",
+            &safety_schema
+        )
+        .is_err(),
+        "SUMX on cached hidden-DAX distinct-count measure must be blocked"
+    );
+    assert!(
+        validate_readonly_dax(
+            "EVALUATE ROW(\"Bad\", SUMX(VALUES('Customer'[City]), [Refresh Duration P50 Seconds]))",
+            &safety_schema
+        )
+        .is_err(),
+        "SUMX on cached hidden-DAX percentile measure must be blocked"
+    );
+    assert!(
+        validate_readonly_dax(
+            "EVALUATE ROW(\"Bad\", SUM(Key Measures[# Customers]))",
+            &safety_schema
+        )
+        .is_err(),
+        "unquoted table-qualified SUM on non-additive measure must be blocked"
+    );
+    let (safety_ont, _) = open_fabric_ontology::ontology::draft_from_models(&[safety_schema], None);
+    let cust_metric = safety_ont.metrics.iter().find(|m| m.name == "# Customers").unwrap();
+    assert_eq!(cust_metric.safety.additivity, "non_additive");
+    assert!(cust_metric.safety.blocked_ops.contains(&"sum".to_string()));
+    let p50_metric = safety_ont.metrics.iter().find(|m| m.name == "Refresh Duration P50 Seconds").unwrap();
+    assert_eq!(p50_metric.safety.additivity, "non_additive");
+    assert!(p50_metric.safety.blocked_ops.contains(&"sum".to_string()));
 }
