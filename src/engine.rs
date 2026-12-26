@@ -2311,21 +2311,31 @@ impl RouterEngine {
             if sums.is_empty() { None } else { Some(sums) }
         };
 
-        let effective_cap = spec.top.unwrap_or(spec.max_rows).clamp(1, 10_000);
+        let max_rows_cap = spec.max_rows.clamp(1, 10_000);
+        let effective_cap = spec.top.unwrap_or(max_rows_cap).clamp(1, 10_000);
         // 1. Check user+model+refresh-scoped cache (< 1 ms hit!)
-        if let Some(rows) =
+        if let Some(mut rows) =
             self.cache
                 .get_query_rows(&user_hash, &schema.model_id, &schema.refresh_gen, &dax_hash)
         {
+            let raw_len = rows.len();
+            let raw_dax_truncated = spec.dax.is_some() && raw_len > max_rows_cap;
+            if raw_dax_truncated {
+                rows.truncate(max_rows_cap);
+                warnings.push(format!(
+                    "Raw DAX returned {raw_len} rows, truncated to max_rows ({max_rows_cap}). Add TOPN/ORDER BY in DAX or raise max_rows."
+                ));
+            }
             let row_sums = compute_row_sums(&rows);
-            let is_truncated = spec.dax.is_none()
+            let grouped_truncated = spec.dax.is_none()
                 && !spec.group_by.is_empty()
                 && rows.len() >= effective_cap;
-            if is_truncated && spec.top.is_none() {
+            if grouped_truncated && spec.top.is_none() {
                 warnings.push(format!(
                     "Result hit max_rows cap ({effective_cap}); additional rows were omitted, so returned_rows_sum covers only the returned rows, not the full grand total. Pass top or filters to narrow, or omit group_by for the exact total."
                 ));
             }
+            let is_truncated = raw_dax_truncated || grouped_truncated;
             let mut resp = json!({
                 "ok": true,
                 "model": schema.model_name,
@@ -2402,7 +2412,20 @@ impl RouterEngine {
             }
         };
 
-        let mut capped: Vec<Map<String, Value>> = rows.into_iter().take(spec.max_rows.clamp(1, 10_000)).collect();
+        // Keep full rows (up to hard 10,000 safety cap) for raw DAX cache storage so a small
+        // `max_rows` call (e.g. max_rows=3) never poisons query_cache for later larger `max_rows` calls.
+        let cacheable_rows: Vec<Map<String, Value>> = if spec.dax.is_some() {
+            rows.into_iter().take(10_000).collect()
+        } else {
+            rows.into_iter().take(max_rows_cap).collect()
+        };
+        let raw_len = cacheable_rows.len();
+        let raw_dax_truncated = spec.dax.is_some() && raw_len > max_rows_cap;
+        let mut capped: Vec<Map<String, Value>> = if raw_dax_truncated {
+            cacheable_rows.iter().take(max_rows_cap).cloned().collect()
+        } else {
+            cacheable_rows.clone()
+        };
         let mut final_statement = statement;
         let mut final_norm_dax = norm_dax;
         let mut filter_hints: Vec<Value> = Vec::new();
@@ -2475,23 +2498,34 @@ impl RouterEngine {
         }
 
         if !healed_from_empty {
+            let to_store = if spec.dax.is_some() {
+                &cacheable_rows
+            } else {
+                &capped
+            };
             let _ = self.cache.put_query_rows(
                 &user_hash,
                 &schema.model_id,
                 &schema.refresh_gen,
                 &dax_hash,
-                &capped,
+                to_store,
             );
         }
         let row_sums = compute_row_sums(&capped);
-        let is_truncated = spec.dax.is_none()
+        if raw_dax_truncated {
+            warnings.push(format!(
+                "Raw DAX returned {raw_len} rows, truncated to max_rows ({max_rows_cap}). Add TOPN/ORDER BY in DAX or raise max_rows."
+            ));
+        }
+        let grouped_truncated = spec.dax.is_none()
             && !spec.group_by.is_empty()
             && capped.len() >= effective_cap;
-        if is_truncated && spec.top.is_none() {
+        if grouped_truncated && spec.top.is_none() {
             warnings.push(format!(
                 "Result hit max_rows cap ({effective_cap}); additional rows were omitted, so returned_rows_sum covers only the returned rows, not the full grand total. Pass top or filters to narrow, or omit group_by for the exact total."
             ));
         }
+        let is_truncated = raw_dax_truncated || grouped_truncated;
 
         let mut resp = json!({
             "ok": true,

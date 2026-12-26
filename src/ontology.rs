@@ -882,11 +882,40 @@ fn yaml_str(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// Strip DAX-style brackets (`[Sales Amount]`) or table qualification (`'Key Measures'[Sales Amount]`,
+/// `Key Measures[Sales Amount]`) so `ontology_resolve` and `ontology_lineage` accept the same syntax LLMs use in DAX.
+fn normalize_lookup_term(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let bare = inner.trim();
+        if !bare.is_empty() && !bare.contains('[') {
+            return bare.to_lowercase();
+        }
+    }
+    if let Some(open) = trimmed.rfind('[') {
+        if trimmed.ends_with(']') && open + 1 < trimmed.len() - 1 {
+            let bare = trimmed[open + 1..trimmed.len() - 1].trim();
+            if !bare.is_empty() {
+                return bare.to_lowercase();
+            }
+        }
+    }
+    trimmed.to_lowercase()
+}
+
 /// Deterministic resolve of a business term/synonym against the Virtual Ontology.
 /// Enriches bindings with human-readable `modelName`, `modelStatus`, and `defaultDateColumn`
 /// so AI agents never need an extra `discover` turn to translate `modelId` UUIDs.
 pub fn resolve_term(ont: &VirtualOntology, term: &str, kind_filter: Option<&str>) -> Value {
-    let q = term.trim().to_lowercase();
+    let q = normalize_lookup_term(term);
+    if q.is_empty() {
+        return json!({
+            "term": term,
+            "resolved": Value::Null,
+            "ambiguous": false,
+            "alternatives": [],
+        });
+    }
     let model_info: HashMap<&str, &OntologyModel> = ont
         .models
         .iter()
@@ -998,11 +1027,18 @@ pub fn resolve_term(ont: &VirtualOntology, term: &str, kind_filter: Option<&str>
 
 /// Return full provenance, bindings, verified cross-model links, and hashes for any ontology object.
 pub fn get_lineage(ont: &VirtualOntology, id_or_name: &str) -> Value {
-    let q = id_or_name.trim().to_lowercase();
+    let q = normalize_lookup_term(id_or_name);
+    if q.is_empty() {
+        return json!({ "found": false, "query": id_or_name });
+    }
     if let Some(m) = ont
         .metrics
         .iter()
-        .find(|m| m.id.to_lowercase() == q || m.name.to_lowercase() == q)
+        .find(|m| {
+            m.id.to_lowercase() == q
+                || m.name.to_lowercase() == q
+                || m.synonyms.iter().any(|s| s.to_lowercase() == q)
+        })
     {
         let model_ids: HashSet<&str> = m.bindings.iter().map(|b| b.model_id.as_str()).collect();
         let rel_links: Vec<&OntologyLink> = ont
@@ -1020,7 +1056,11 @@ pub fn get_lineage(ont: &VirtualOntology, id_or_name: &str) -> Value {
     if let Some(c) = ont
         .concepts
         .iter()
-        .find(|c| c.id.to_lowercase() == q || c.name.to_lowercase() == q)
+        .find(|c| {
+            c.id.to_lowercase() == q
+                || c.name.to_lowercase() == q
+                || c.synonyms.iter().any(|s| s.to_lowercase() == q)
+        })
     {
         let rel_links: Vec<&OntologyLink> = ont.links.iter().filter(|l| l.concept_id == c.id).collect();
         return json!({

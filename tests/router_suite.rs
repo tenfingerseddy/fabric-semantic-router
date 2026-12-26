@@ -5565,4 +5565,50 @@ async fn regression_live_discover_and_explain_hardening() {
         .unwrap();
     assert_eq!(top_q["truncated"], true);
     assert!(top_q.get("warnings").is_none());
+
+    // 33. ontology_resolve and ontology_lineage accept DAX-style [Metric] & Table[Metric] refs and reject empty queries
+    let res_br = open_fabric_ontology::ontology::resolve_term(&drafted_ont, "[Sales Amount]", None);
+    assert_eq!(res_br["resolved"]["name"], "Sales Amount", "ontology_resolve strips [Measure] brackets");
+    let res_qual = open_fabric_ontology::ontology::resolve_term(&drafted_ont, "'Sales'[Sales Amount]", None);
+    assert_eq!(res_qual["resolved"]["name"], "Sales Amount", "ontology_resolve strips Table[Measure] qualification");
+    let res_empty = open_fabric_ontology::ontology::resolve_term(&drafted_ont, "   ", None);
+    assert!(res_empty["resolved"].is_null(), "empty resolve_term must not match every ontology object");
+    let lin_br = open_fabric_ontology::ontology::get_lineage(&drafted_ont, "[Sales Amount]");
+    assert_eq!(lin_br["found"], true, "ontology_lineage strips [Measure] brackets");
+    assert_eq!(lin_br["object"]["name"], "Sales Amount");
+
+    // 34. Raw DAX max_rows truncation flags truncated=true + warning AND does not poison query_cache for larger max_rows
+    let raw_small = neg_eng
+        .query_batch(vec![SingleQuerySpec {
+            model: "Neg_SM".into(),
+            dax: Some("EVALUATE SUMMARIZECOLUMNS('Customer'[City], \"Variance to Target\", [Variance to Target])".into()),
+            max_rows: 1,
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(raw_small["ok"], true);
+    assert_eq!(raw_small["row_count"], 1);
+    assert_eq!(raw_small["truncated"], true, "raw DAX truncated by max_rows=1 must flag truncated=true");
+    assert!(
+        raw_small["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|w| w.as_str().unwrap_or("").contains("truncated to max_rows (1)")),
+        "raw DAX truncation emits clear warning (got: {raw_small})"
+    );
+    // Subsequent call with max_rows=10 hits cache and returns ALL 3 rows (not poisoned by max_rows=1!)
+    let raw_full = neg_eng
+        .query_batch(vec![SingleQuerySpec {
+            model: "Neg_SM".into(),
+            dax: Some("EVALUATE SUMMARIZECOLUMNS('Customer'[City], \"Variance to Target\", [Variance to Target])".into()),
+            max_rows: 10,
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(raw_full["cached"], true);
+    assert_eq!(raw_full["row_count"], 3, "query_cache must store full raw DAX rows, not truncated max_rows=1 slice");
+    assert!(raw_full.get("truncated").is_none());
 }

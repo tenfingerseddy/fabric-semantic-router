@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.4.18 (2026-12-26)
+
+- Fixed raw DAX `query_cache` poisoning and silent `max_rows` truncation in `query` (`src/engine.rs`): raw `EVALUATE` DAX results are now cached up to the 10,000-row ceiling and sliced to the caller's `max_rows` on both live and cached reads, preventing a small `max_rows` call (such as `max_rows = 3`) from permanently truncating later calls for the same DAX with a larger `max_rows`, and emitting `"truncated": true` plus a clear warning whenever raw DAX rows exceed `max_rows`.
+- Normalized DAX-style bracketed (`[Sales Amount]`) and table-qualified (`Key Measures[Sales Amount]`, `'Key Measures'[Sales Amount]`) references across `ontology_resolve` and `ontology_lineage` (`src/ontology.rs`), added exact synonym lookup in `ontology_lineage`, and guarded empty `resolve_term` queries from matching every object.
+
 ## v1.4.17 (2026-12-26)
 
 - Upgraded `discover(query)` SQLite `catalog_fts` ranking and scoping (`src/cache.rs`, `src/engine.rs`): added exact and prefix `object_name` priority plus column-weighted BM25 (`object_name: 10.0`, `table_name: 3.0`, `model_name: 2.0`, `description: 1.0`) and pushed `model_id IN (...)` filtering directly into SQLite (`search_fts_scoped`). Eliminates cross-workspace `LIMIT` starvation when many workspaces are cached and fixes live `discover("Sales Amount")` and `discover("Gross Margin %")` so the exact measure ranks `#1` instead of missing the top 8 or ranking `#6`.
