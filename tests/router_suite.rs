@@ -5611,4 +5611,65 @@ async fn regression_live_discover_and_explain_hardening() {
     assert_eq!(raw_full["cached"], true);
     assert_eq!(raw_full["row_count"], 3, "query_cache must store full raw DAX rows, not truncated max_rows=1 slice");
     assert!(raw_full.get("truncated").is_none());
+
+    // 35. Flexible LLM JSON coercion on SingleQuerySpec & MCP explain (scalar measure/group_by, single filter object, singular aliases)
+    let flex_spec: SingleQuerySpec = serde_json::from_value(json!({
+        "model": "Neg_SM",
+        "measure": "Variance to Target",
+        "group_by": "Customer[City]",
+        "filter": { "column": "Customer[City]", "values": "Warrnambool" }
+    }))
+    .expect("SingleQuerySpec accepts singular measure, string group_by, and single filter object");
+    assert_eq!(flex_spec.measures, vec!["Variance to Target"]);
+    assert_eq!(flex_spec.group_by, vec!["Customer[City]"]);
+    assert_eq!(flex_spec.filters.len(), 1);
+    assert_eq!(flex_spec.filters[0].values, vec!["Warrnambool"]);
+
+    let mcp_flex_exp = handle_rpc(
+        &neg_eng,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 901,
+            "method": "tools/call",
+            "params": {
+                "name": "explain",
+                "arguments": {
+                    "model": "Neg_SM",
+                    "measures": ["Variance to Target"],
+                    "filter": { "column": "Customer[City]", "values": "Warrnambool" }
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(mcp_flex_exp.get("error").is_none(), "MCP explain accepts measures[] & single filter object: {mcp_flex_exp}");
+
+    // 36. peek auto-routes omitted model on single-model and unique-column multi-model workspaces,
+    // while resolve_model("") refuses to pick a random model when multiple models exist
+    let auto_peek = peek_eng.peek("", "Product", "Category", None, 10).await.unwrap();
+    assert_eq!(auto_peek["model"], "Peek_SM");
+    assert_eq!(auto_peek["routed_model_via"], "catalog:single_model");
+
+    // Multi-model workspace: unique column auto-routes cleanly, whereas empty-model raw DAX refuses random routing!
+    let mm_peek = eng.peek("", "", "Departments[Department]", None, 10).await.unwrap();
+    assert_eq!(mm_peek["model"], "SM_Expenses");
+    assert_eq!(mm_peek["routed_model_via"], "catalog:unique_column");
+
+    let ambig_dax = eng
+        .query_batch(vec![SingleQuerySpec {
+            model: "".into(),
+            dax: Some("EVALUATE ROW(\"x\", 1)".into()),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(ambig_dax["ok"], false);
+    assert!(ambig_dax["error"].as_str().unwrap_or("").contains("require 'model'"));
+
+    let ambig_spot = eng.export_spotlight("").await.unwrap_err().to_string();
+    assert!(
+        ambig_spot.contains("Model is required"),
+        "resolve_model('') on multi-model workspace must refuse silent alphabetical routing (got: {ambig_spot})"
+    );
 }

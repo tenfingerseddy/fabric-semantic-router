@@ -43,17 +43,63 @@ fn default_max_hops() -> usize {
     4
 }
 
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::Null => Ok(Vec::new()),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![s])
+            }
+        }
+        Value::Array(arr) => Ok(arr
+            .into_iter()
+            .filter_map(|v| v.as_str().map(ToString::to_string))
+            .collect()),
+        other => Err(serde::de::Error::custom(format!(
+            "expected string or array of strings, got {other}"
+        ))),
+    }
+}
+
+pub fn deserialize_filters_or_one<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<FilterSpec>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    parse_filters_value(val).map_err(serde::de::Error::custom)
+}
+
+/// Accept a JSON array of `FilterSpec`, a single `FilterSpec` object, or `null` so LLM tool calls
+/// passing `"filters": {"column": ..., "values": ...}` succeed on Turn 1 without a retry.
+pub fn parse_filters_value(val: Value) -> Result<Vec<FilterSpec>> {
+    match val {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(_) => Ok(serde_json::from_value(val)?),
+        Value::Object(_) => Ok(vec![serde_json::from_value(val)?]),
+        other => bail!("expected filter object or array of filters, got {other}"),
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SingleQuerySpec {
     #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub dax: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "measure", deserialize_with = "deserialize_string_or_vec")]
     pub measures: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     pub group_by: Vec<String>,
-    #[serde(default)]
+    #[serde(default, alias = "filter", deserialize_with = "deserialize_filters_or_one")]
     pub filters: Vec<FilterSpec>,
     #[serde(default)]
     pub cross_model_filter: Option<CrossModelFilter>,
@@ -773,6 +819,19 @@ impl RouterEngine {
     async fn resolve_model(&self, model_name: &str) -> Result<ModelSchema> {
         let models = self.ensure_catalog(false, None).await?;
         let needle = model_name.trim().to_lowercase();
+        if needle.is_empty() {
+            if models.len() == 1 {
+                return Ok(models[0].clone());
+            }
+            if models.is_empty() {
+                bail!("No accessible Fabric Semantic Models found.");
+            }
+            let avail: Vec<&str> = models.iter().map(|m| m.model_name.as_str()).take(15).collect();
+            bail!(
+                "Model is required when multiple models are accessible. Available live models: {}",
+                avail.join(", ")
+            );
+        }
         if let Some(m) = models
             .iter()
             .find(|m| m.model_name.to_lowercase() == needle || m.model_id.to_lowercase() == needle)
@@ -1278,7 +1337,49 @@ impl RouterEngine {
     ) -> Result<Value> {
         let t0 = Instant::now();
         let user_hash = self.fabric.auth().user_hash().await?;
-        let schema = self.resolve_model(model_name).await?;
+        let (schema, routed_via) = if model_name.trim().is_empty() {
+            let models = self.ensure_catalog(false, None).await?;
+            if models.len() == 1 {
+                (models[0].clone(), Some("catalog:single_model"))
+            } else if models.is_empty() {
+                bail!("No accessible Fabric Semantic Models found.");
+            } else {
+                let matching: Vec<&ModelSchema> = models
+                    .iter()
+                    .filter(|m| {
+                        let res = if column.contains('[') || table.trim().is_empty() {
+                            resolve_column_spec(m, column)
+                        } else if table.contains('[') {
+                            let (t, _) = split_table_column(table)
+                                .unwrap_or_else(|_| (table.to_string(), String::new()));
+                            resolve_schema_column(m, &t, column)
+                        } else {
+                            resolve_schema_column(m, table, column)
+                        };
+                        res.is_ok()
+                    })
+                    .collect();
+                if matching.len() == 1 {
+                    (matching[0].clone(), Some("catalog:unique_column"))
+                } else if matching.len() > 1 {
+                    let names: Vec<&str> = matching.iter().map(|m| m.model_name.as_str()).collect();
+                    bail!(
+                        "Column '{}' matches multiple models ({}). Specify 'model'.",
+                        if table.trim().is_empty() { column.to_string() } else { format!("{table}[{column}]") },
+                        names.join(", ")
+                    );
+                } else {
+                    let avail: Vec<&str> = models.iter().map(|m| m.model_name.as_str()).take(15).collect();
+                    bail!(
+                        "Column '{}' not found in any accessible model. Specify 'model' from: {}",
+                        if table.trim().is_empty() { column.to_string() } else { format!("{table}[{column}]") },
+                        avail.join(", ")
+                    );
+                }
+            }
+        } else {
+            (self.resolve_model(model_name).await?, None)
+        };
         let cap = limit.clamp(1, 200);
 
         // Pre-flight table/column validation + case canonicalization (< 0.1 ms, zero wasted Fabric HTTP calls)
@@ -1335,6 +1436,9 @@ impl RouterEngine {
                     }
                     cached["cached"] = json!(true);
                     cached["pushed_search"] = json!(false);
+                    if let Some(via) = routed_via {
+                        cached["routed_model_via"] = json!(via);
+                    }
                     cached["elapsed_ms"] = json!(elapsed_ms(t0));
                     return Ok(cached);
                 }
@@ -1355,6 +1459,9 @@ impl RouterEngine {
                 }
                 cached["cached"] = json!(true);
                 cached["pushed_search"] = json!(false);
+                if let Some(via) = routed_via {
+                    cached["routed_model_via"] = json!(via);
+                }
                 cached["elapsed_ms"] = json!(elapsed_ms(t0));
                 return Ok(cached);
             }
@@ -1476,6 +1583,9 @@ impl RouterEngine {
         });
         if let Some(dc) = total_distinct_count {
             profile["total_distinct_count"] = json!(dc);
+        }
+        if let Some(via) = routed_via {
+            profile["routed_model_via"] = json!(via);
         }
 
         // Only store full (non-search) profiles in dim_cache so filtered subsets never pollute full column profiles

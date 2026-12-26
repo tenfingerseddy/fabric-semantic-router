@@ -168,20 +168,29 @@ async fn http_explain(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let eng = scoped_engine(&eng, &headers);
     let model = body["model"].as_str().unwrap_or("");
-    let measure = body["measure"].as_str().unwrap_or("");
+    let measure = body["measure"]
+        .as_str()
+        .or_else(|| {
+            body.get("measures")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("");
     let filters: Vec<FilterSpec> = body
         .get("filters")
+        .or_else(|| body.get("filter"))
         .cloned()
-        .map(serde_json::from_value)
+        .map(crate::engine::parse_filters_value)
         .transpose()
-        .map_err(|e| err_resp(e.into()))?
+        .map_err(err_resp)?
         .unwrap_or_default();
     let compare: Vec<FilterSpec> = body
         .get("compare_filters")
         .cloned()
-        .map(serde_json::from_value)
+        .map(crate::engine::parse_filters_value)
         .transpose()
-        .map_err(|e| err_resp(e.into()))?
+        .map_err(err_resp)?
         .unwrap_or_default();
     let top_k = body["top_k"].as_u64().unwrap_or(5) as usize;
     eng.explain(model, measure, filters, compare, body["decompose_by"].as_str(), top_k)

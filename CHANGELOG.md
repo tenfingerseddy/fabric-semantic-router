@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.4.19 (2026-12-26)
+
+- Added flexible LLM JSON coercion across `query` and `explain` (`src/engine.rs`, `src/mcp.rs`, `src/http.rs`, zero extra MCP schema tokens): `SingleQuerySpec` now accepts scalar strings for `measures` and `group_by`, a single object for `filters`, and singular aliases (`measure`, `filter`), while `explain` accepts `filter` (singular object or array) and `measures: [...]`, eliminating Turn-1 deserialization retries when AI agents omit brackets around single-item inputs.
+- Added zero-config omitted-`model` auto-routing to `peek` (`src/engine.rs`, `src/mcp.rs`): omitting `model` now routes automatically on single-model workspaces (`routed_model_via: "catalog:single_model"`) and multi-model workspaces where the requested column uniquely identifies a model (`routed_model_via: "catalog:unique_column"`), bringing `peek` to full parity with `query` and `explain`.
+- Fixed `resolve_model("")` (`src/engine.rs`) on multi-model workspaces to refuse silent alphabetical model guessing (`Model is required when multiple models are accessible`) instead of picking an arbitrary model.
+
 ## v1.4.18 (2026-12-26)
 
 - Fixed raw DAX `query_cache` poisoning and silent `max_rows` truncation in `query` (`src/engine.rs`): raw `EVALUATE` DAX results are now cached up to the 10,000-row ceiling and sliced to the caller's `max_rows` on both live and cached reads, preventing a small `max_rows` call (such as `max_rows = 3`) from permanently truncating later calls for the same DAX with a larger `max_rows`, and emitting `"truncated": true` plus a clear warning whenever raw DAX rows exceed `max_rows`.

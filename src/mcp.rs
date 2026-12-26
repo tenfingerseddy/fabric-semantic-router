@@ -216,9 +216,7 @@ async fn dispatch_tool(engine: &RouterEngine, name: &str, args: Value) -> Result
                 .await
         }
         "peek" => {
-            let model = args["model"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("missing 'model'"))?;
+            let model = args["model"].as_str().unwrap_or("");
             let table = args["table"].as_str().unwrap_or("");
             let column = args["column"]
                 .as_str()
@@ -240,17 +238,24 @@ async fn dispatch_tool(engine: &RouterEngine, name: &str, args: Value) -> Result
             let model = args["model"].as_str().unwrap_or("");
             let measure = args["measure"]
                 .as_str()
+                .or_else(|| {
+                    args.get("measures")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_str())
+                })
                 .ok_or_else(|| anyhow::anyhow!("missing 'measure'"))?;
             let filters: Vec<FilterSpec> = args
                 .get("filters")
+                .or_else(|| args.get("filter"))
                 .cloned()
-                .map(serde_json::from_value)
+                .map(crate::engine::parse_filters_value)
                 .transpose()?
                 .unwrap_or_default();
             let compare_filters: Vec<FilterSpec> = args
                 .get("compare_filters")
                 .cloned()
-                .map(serde_json::from_value)
+                .map(crate::engine::parse_filters_value)
                 .transpose()?
                 .unwrap_or_default();
             let top_k = args["top_k"].as_u64().unwrap_or(5) as usize;
